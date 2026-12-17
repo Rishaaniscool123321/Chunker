@@ -305,7 +305,9 @@ def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
             info.update(cli=str(path), kind="native")
             prefix = [sys.executable, str(path)] if path.suffix.lower() == ".py" else [str(path)]
             if memory:
-                prefix.append("-Xmx%s" % memory)
+                # Native launchers pass arguments to Chunker, not the JVM, so use JAVA_TOOL_OPTIONS instead.
+                options = re.sub(r"\s*-Xmx\S+", "", os.environ.get("JAVA_TOOL_OPTIONS", ""))
+                os.environ["JAVA_TOOL_OPTIONS"] = (options + " -Xmx%s" % memory).strip()
             return prefix, info
         jar = path
     else:
@@ -734,10 +736,10 @@ def convert_world(
                 line = raw.rstrip()
                 if not line or line.startswith("Picked up "):  # JVM environment notices
                     continue
-                pct = re.match(r"^(\d+(?:\.\d+)?)%$", line)
+                pct = re.match(r"^(\d+(?:[.,]\d+)?)%$", line)  # "45.23%" (or "45,23%" in some locales)
                 if pct:
                     if progress:
-                        progress(float(pct.group(1)) / 100.0, "Converting")
+                        progress(float(pct.group(1).replace(",", ".")) / 100.0, "Converting")
                     continue
                 tail.append(line)
                 del tail[:-60]
