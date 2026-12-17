@@ -14,8 +14,10 @@ It ships in three forms that share one implementation:
 
 Everything is plain Python 3.8+ standard library: no `pip install`. Chunker itself needs **Java 17+**. On first use the
 script downloads the official `chunker-cli-<version>.jar` from this repository's
-[GitHub releases](https://github.com/HiveGamesOSS/Chunker/releases) (verifying GitHub's SHA-256 digest) and caches it.
-You can instead point `CHUNKER_CLI` at a jar or at a native `chunker-cli` executable from the releases.
+[GitHub releases](https://github.com/HiveGamesOSS/Chunker/releases) and caches it. It checks the file against the
+SHA-256 digest from GitHub's API; where the API is blocked or rate limited it downloads the release asset directly from
+github.com instead (set `GITHUB_TOKEN` to raise the API limit). You can instead point `CHUNKER_CLI` at a jar or at a
+native `chunker-cli` build from the releases (the executable, or the folder/`.app` it unzips to).
 
 Replace `OWNER` below with the GitHub account that hosts this repository (`HiveGamesOSS` upstream, or your fork).
 
@@ -78,23 +80,24 @@ python3 ai/skills/chunker/scripts/chunker_tool.py convert ~/.minecraft/saves/Sur
 | `chunker_setup` | Check Java 17+; find or download the Chunker CLI. |
 | `chunker_list_formats` | Every output format, grouped by edition, with the latest of each. |
 | `chunker_detect_world` | Edition, version and exact format of a world folder, `.zip` or `.mcworld`. |
-| `chunker_convert_world` | Convert to a new folder, `.mcworld` or `.zip`. Supports friendly formats (`java`, `bedrock 1.21.130`), area limits, converter toggles and all Chunker settings files. Sends progress notifications. |
+| `chunker_convert_world` | Convert to a new folder, `.mcworld` or `.zip`. Supports friendly formats (`java`, `bedrock 1.21.130`), area limits, converter toggles and all Chunker settings files. Sends progress notifications; cancelling the request stops Chunker and removes the partial output. The result lists `missing_mappings` (identifiers Chunker could not map). |
 
 ## Safety
 
 - The input world is never modified. Archives are extracted to a temporary folder (with zip-slip protection).
 - The output must be a new path; existing files are never overwritten.
-- If a conversion fails, its partial output is removed.
+- If a conversion fails, times out or is cancelled, its partial output is removed.
 - Failures come back as JSON with an `error` code and a `hint`, so the assistant can explain them.
 
 ## Environment variables
 
 | Variable | Purpose |
 |---|---|
-| `CHUNKER_CLI` | Path to a `chunker-cli` jar or native executable (skips downloading). |
+| `CHUNKER_CLI` | Path to a `chunker-cli` jar, or a native build's executable or folder (skips downloading). |
 | `CHUNKER_VERSION` | Release tag to download instead of the latest. |
 | `CHUNKER_HOME` | Where the downloaded jar is cached. |
-| `CHUNKER_MEMORY` | Java max heap, e.g. `8G`, for big worlds. |
+| `CHUNKER_MEMORY` | Java max heap, e.g. `8G`, for big worlds (passed as `-Xmx`, or through `JAVA_TOOL_OPTIONS` for native builds, whose launcher doesn't accept JVM flags). |
+| `GITHUB_TOKEN` | Optional; used for the GitHub API call that finds the latest release. |
 | `CHUNKER_NO_DOWNLOAD=1` | Never download. |
 | `JAVA_HOME` | Java installation to use. |
 
@@ -102,5 +105,7 @@ python3 ai/skills/chunker/scripts/chunker_tool.py convert ~/.minecraft/saves/Sur
 
 ```bash
 python3 -m unittest discover -s ai/tests -v      # uses a fake CLI; runs in seconds
+./gradlew :cli:build -x test                      # then run the same code against the real CLI:
+CHUNKER_E2E_CLI=build/libs/chunker-cli-<version>.jar python3 -m unittest discover -s ai/tests -p "test_real_cli.py" -v
 python3 ai/scripts/package_skill.py               # builds dist/chunker-skill.zip for uploads
 ```

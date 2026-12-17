@@ -21,6 +21,7 @@ Chunker converts Minecraft worlds between Java Edition and Bedrock Edition and b
 ./gradlew :cli:build -x test    # just the CLI jar, skip tests -> build/libs/chunker-cli-<version>.jar
 ./gradlew :cli:test             # unit tests; tests tagged "LongRunning" are excluded by default
 python3 -m unittest discover -s ai/tests -v   # AI integration tests (Python only, no Java needed)
+CHUNKER_E2E_CLI=build/libs/chunker-cli-<version>.jar python3 -m unittest discover -s ai/tests -p "test_real_cli.py" -v
 ```
 
 Block identifiers are validated against the Java and Bedrock palettes during tests, so mapping mistakes fail the build.

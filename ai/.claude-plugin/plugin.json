@@ -8,5 +8,19 @@
   "homepage": "https://github.com/HiveGamesOSS/Chunker",
   "repository": "https://github.com/HiveGamesOSS/Chunker",
   "license": "MIT",
-  "keywords": ["minecraft", "world-conversion", "bedrock", "java-edition", "mcworld"]
+  "keywords": [
+    "minecraft",
+    "world-conversion",
+    "bedrock",
+    "java-edition",
+    "mcworld"
+  ],
+  "network": {
+    "hosts": [
+      "api.github.com",
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ]
+  }
 }
