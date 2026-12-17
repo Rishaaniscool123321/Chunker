@@ -483,6 +483,7 @@ class McpTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "chunker_detect_world", "arguments": {}}},
         ])
         self.assertTrue(replies[1]["result"]["isError"])
+        self.assertEqual(replies[1]["result"]["structuredContent"]["message"], "Missing required argument: world_path")
 
 
     def test_cancel_stops_conversion_and_sends_no_result(self):

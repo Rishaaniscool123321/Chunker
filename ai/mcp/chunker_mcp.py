@@ -199,7 +199,10 @@ def handle_tool_call(request_id, params: dict, cancel: threading.Event) -> None:
         response = result_content(payload)
     except ct.ChunkerError as error:
         response = result_content(error.to_dict(), is_error=True)
-    except (KeyError, TypeError, ValueError) as error:
+    except KeyError as error:
+        response = result_content({"ok": False, "error": "invalid_argument",
+                                   "message": "Missing required argument: %s" % error.args[0]}, is_error=True)
+    except (TypeError, ValueError) as error:
         response = result_content({"ok": False, "error": "invalid_argument", "message": str(error)}, is_error=True)
     except Exception as error:  # keep the server alive whatever happens
         traceback.print_exc(file=sys.stderr)
