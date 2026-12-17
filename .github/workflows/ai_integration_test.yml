@@ -1,0 +1,26 @@
+name: AI integration tests
+
+on:
+  push:
+    paths: [ "ai/**", ".claude-plugin/**", "gemini-extension.json", ".github/workflows/ai_integration_test.yml" ]
+  pull_request:
+    paths: [ "ai/**", ".claude-plugin/**", "gemini-extension.json", ".github/workflows/ai_integration_test.yml" ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s ai/tests -v
+      - name: Package skill
+        run: python ai/scripts/package_skill.py

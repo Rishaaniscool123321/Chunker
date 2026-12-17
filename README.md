@@ -93,6 +93,22 @@ Settings -> Converter Settings tab, the CLI also supports preloading settings fr
 You can also get Chunker to list available formats by providing an incorrect input,
 e.g. `java -jar chunker-VERSION.jar -f ?`.
 
+AI Assistant Usage
+--------
+
+Chunker can be used by AI assistants and coding agents, so you can ask for a conversion in plain language
+(e.g. "convert this world to Bedrock so I can play it on my phone"). The [`ai/`](ai) folder contains:
+
+- an [Agent Skill](ai/skills/chunker/SKILL.md) for Claude, ChatGPT, OpenAI Codex, Gemini CLI, GitHub Copilot, Cursor
+  and other tools that support the [Agent Skills](https://agentskills.io) format,
+- an [MCP server](ai/mcp/chunker_mcp.py) with detect/convert tools for Claude Desktop, Claude Code, Codex, Gemini CLI,
+  Cursor, VS Code and other MCP clients,
+- a Claude Code plugin marketplace (`/plugin marketplace add HiveGamesOSS/Chunker`) and a Gemini CLI extension
+  (`gemini extensions install https://github.com/HiveGamesOSS/Chunker`).
+
+They need Python 3.8+ and Java 17+, and download the CLI jar from the releases automatically. See
+[ai/README.md](ai/README.md) for setup instructions for each assistant.
+
 Building
 --------
 
