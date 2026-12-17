@@ -49,6 +49,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -58,8 +59,26 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 __version__ = "0.1.0"
 
 GITHUB_REPO = os.environ.get("CHUNKER_GITHUB_REPO", "HiveGamesOSS/Chunker")
-RELEASES_URL = "https://github.com/%s/releases" % GITHUB_REPO
+GITHUB_URL = "https://github.com"
+GITHUB_API = "https://api.github.com"
+RELEASES_URL = "%s/%s/releases" % (GITHUB_URL, GITHUB_REPO)
 JAR_PATTERN = re.compile(r"^chunker-cli-(\d+(?:\.\d+)*)\.jar$", re.IGNORECASE)
+# Writers Chunker lists for its own web app; they don't produce a playable world.
+INTERNAL_FORMATS = ("PREVIEW", "SETTINGS")
+# Converter.logMissingMapping prints "Missing <type> mapping for <id>" to stderr, once per id.
+MISSING_MAPPING = re.compile(r"^Missing (.+?) mapping for (.+)$")
+# Messages CLI.java prints before giving up, mapped to an error code and advice.
+KNOWN_FAILURES = (
+    ("Failed to find suitable reader", "unsupported_world",
+     "Chunker could not read this world. Check that it is a complete Java or Bedrock world (Bedrock worlds need their "
+     "db folder) from a version this Chunker supports; `detect` gives the same answer faster."),
+    ("Failed to find suitable writer", "format_not_supported", "Run `formats` and pick one of the listed formats."),
+    ("Original NBT is not available", "keep_original_nbt_mismatch",
+     "--keep-original-nbt only works when the output is the same edition as the input. Turn it off, or convert to "
+     "the input's edition."),
+    ("Failed to parse", "invalid_settings",
+     "One of the JSON settings was rejected; see `message` and references/settings.md for the expected format."),
+)
 MIN_JAVA = 17
 WORLD_MARKER = "level.dat"
 SETTINGS_FILES = {
@@ -209,33 +228,19 @@ def find_local_jar(version: Optional[str] = None) -> Optional[Path]:
     return best[1] if best else None
 
 
-def _http_get(url: str, accept: str = "application/json", timeout: int = 60):
+def _http_get(url: str, accept: str = "application/json", timeout: int = 60, method: str = "GET"):
     headers = {"Accept": accept, "User-Agent": "chunker-agent-tool/%s" % __version__}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and "api.github.com" in url:
+    if token and url.startswith(GITHUB_API):
         headers["Authorization"] = "Bearer %s" % token
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers, method=method), timeout=timeout)
 
 
-def download_cli(version: Optional[str] = None, progress: Optional[ProgressCallback] = None) -> Path:
-    """Download the official chunker-cli jar from GitHub releases into the cache directory."""
-    version = version or os.environ.get("CHUNKER_VERSION")
-    api = "https://api.github.com/repos/%s/releases/%s" % (
-        GITHUB_REPO,
-        ("tags/" + version) if version else "latest",
-    )
-    try:
-        with _http_get(api) as response:
-            release = json.load(response)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise ChunkerError(
-            "download_failed",
-            "Could not reach GitHub to download Chunker (%s)." % exc,
-            "Download chunker-cli-<version>.jar yourself from %s and either put it next to this script, "
-            "in %s, or set CHUNKER_CLI to its path. In a chat sandbox without internet, upload the jar into the chat."
-            % (RELEASES_URL, cache_dir()),
-        )
-
+def _release_from_api(version: Optional[str]) -> Tuple[str, str, int, Optional[str]]:
+    """Ask the GitHub API for the release; return (asset name, download url, size, sha256 or None)."""
+    api = "%s/repos/%s/releases/%s" % (GITHUB_API, GITHUB_REPO, ("tags/" + version) if version else "latest")
+    with _http_get(api) as response:
+        release = json.load(response)
     assets = [a for a in release.get("assets", []) if JAR_PATTERN.match(a.get("name", ""))]
     if not assets:
         raise ChunkerError(
@@ -244,55 +249,136 @@ def download_cli(version: Optional[str] = None, progress: Optional[ProgressCallb
             "Pick a release that has one at %s and set CHUNKER_VERSION, or set CHUNKER_CLI." % RELEASES_URL,
         )
     asset = assets[0]
+    digest = (asset.get("digest") or "").lower()
+    sha256 = digest[7:] if digest.startswith("sha256:") else None
+    return asset["name"], asset["browser_download_url"], int(asset.get("size") or 0), sha256
+
+
+def _latest_tags_without_api() -> List[str]:
+    """Release tags, newest first, found without the GitHub API (it is rate limited and often blocked in sandboxes)."""
+    try:  # github.com/<repo>/releases/latest redirects to .../releases/tag/<tag>
+        with _http_get("%s/%s/releases/latest" % (GITHUB_URL, GITHUB_REPO), accept="text/html", method="HEAD") as response:
+            match = re.search(r"/releases/tag/v?(\d+(?:\.\d+)*)$", urllib.parse.unquote(response.geturl()))
+            if match:  # only version-shaped tags: the tag becomes part of a file name
+                return [match.group(1)]
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    git = shutil.which("git")
+    if git:
+        try:
+            proc = subprocess.run([git, "ls-remote", "--tags", "--refs", "%s/%s" % (GITHUB_URL, GITHUB_REPO)],
+                                  capture_output=True, text=True, timeout=60)
+            tags = re.findall(r"refs/tags/v?(\d+(?:\.\d+)*)$", proc.stdout, re.MULTILINE)
+            return sorted(set(tags), key=version_key, reverse=True)[:3]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return []
+
+
+def _fetch(url: str, partial: Path, size: int, progress: Optional[ProgressCallback]) -> str:
+    """Download url into partial and return its SHA-256."""
+    digest = hashlib.sha256()
+    with _http_get(url, accept="application/octet-stream", timeout=300) as response, open(partial, "wb") as handle:
+        total = int(response.headers.get("Content-Length") or size or 0)
+        done = 0
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            handle.write(chunk)
+            digest.update(chunk)
+            done += len(chunk)
+            if progress and total:
+                progress(min(done / total, 1.0), "Downloading Chunker")
+    return digest.hexdigest()
+
+
+def download_cli(version: Optional[str] = None, progress: Optional[ProgressCallback] = None) -> Path:
+    """Download the official chunker-cli jar from GitHub releases into the cache directory."""
+    version = (version or os.environ.get("CHUNKER_VERSION") or "").strip()
+    version = re.sub(r"^[vV](?=\d)", "", version) or None  # release tags are bare, e.g. 1.22.1
+    if version and not re.match(r"^\d+(?:\.\d+)*$", version):
+        raise ChunkerError("invalid_argument", "CHUNKER_VERSION must be a release version such as 1.22.1, not %r." % version)
+    manual = ("Download chunker-cli-<version>.jar yourself from %s and either put it next to this script, in %s, or "
+              "set CHUNKER_CLI to its path. In a chat sandbox without internet, upload the jar into the chat."
+              % (RELEASES_URL, cache_dir()))
+
+    # Preferred: the API, which also gives the SHA-256 GitHub computed for the asset. If it is unreachable or rate
+    # limited, fall back to the plain download URL (same host, still HTTPS, but no checksum to compare against).
+    candidates: List[Tuple[str, str, int, Optional[str]]] = []
+    try:
+        candidates.append(_release_from_api(version))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        tags = [version] if version else _latest_tags_without_api()
+        if not tags:
+            raise ChunkerError("download_failed", "Could not reach GitHub to download Chunker (%s)." % exc, manual)
+        log("GitHub API unavailable (%s); downloading the release asset directly." % exc)
+        for tag in tags:
+            name = "chunker-cli-%s.jar" % tag
+            candidates.append((name, "%s/download/%s/%s" % (RELEASES_URL, tag, name), 0, None))
+
     target_dir = cache_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / asset["name"]
-    if target.exists() and zipfile.is_zipfile(target):
-        return target
-
-    log("Downloading %s (%.1f MB) from %s ..." % (asset["name"], asset.get("size", 0) / 1e6, RELEASES_URL))
-    partial = target.with_suffix(".jar.part")
-    digest = hashlib.sha256()
-    try:
-        with _http_get(asset["browser_download_url"], accept="application/octet-stream", timeout=300) as response, open(
-            partial, "wb"
-        ) as handle:
-            total = int(response.headers.get("Content-Length") or asset.get("size") or 0)
-            done = 0
-            while True:
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                digest.update(chunk)
-                done += len(chunk)
-                if progress and total:
-                    progress(done / total, "Downloading Chunker")
-    except (urllib.error.URLError, OSError) as exc:
+    last_error: Optional[Exception] = None
+    for name, url, size, expected in candidates:
+        target = target_dir / name
+        if target.exists() and zipfile.is_zipfile(target):
+            return target
+        log("Downloading %s%s from %s ..." % (name, " (%.1f MB)" % (size / 1e6) if size else "", RELEASES_URL))
+        partial = target.with_name(target.name + ".part")
         try:
+            actual = _fetch(url, partial, size, progress)
+        except (urllib.error.URLError, OSError) as exc:
+            last_error = exc
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+            continue
+        if expected and expected != actual:
             partial.unlink()
-        except OSError:
-            pass
-        raise ChunkerError("download_failed", "Downloading %s failed (%s)." % (asset["name"], exc),
-                           "Retry, or download it manually from %s and set CHUNKER_CLI." % RELEASES_URL)
+            raise ChunkerError("checksum_mismatch", "The downloaded jar did not match GitHub's SHA-256 checksum.",
+                               "Retry the download; if it keeps failing, download the jar manually.")
+        if not zipfile.is_zipfile(partial):
+            partial.unlink()
+            raise ChunkerError("bad_download", "The downloaded file is not a valid jar.", "Retry or download it manually.")
+        partial.replace(target)
+        log("Saved Chunker to %s (SHA-256 %s%s)" % (target, actual, ", verified" if expected else ""))
+        return target
+    raise ChunkerError("download_failed", "Downloading Chunker failed (%s)." % last_error, manual)
 
-    expected = (asset.get("digest") or "").lower()
-    if expected.startswith("sha256:") and expected[7:] != digest.hexdigest():
-        partial.unlink()
-        raise ChunkerError("checksum_mismatch", "The downloaded jar did not match GitHub's SHA-256 checksum.",
-                           "Retry the download; if it keeps failing, download the jar manually.")
-    if not zipfile.is_zipfile(partial):
-        partial.unlink()
-        raise ChunkerError("bad_download", "The downloaded file is not a valid jar.", "Retry or download it manually.")
-    partial.replace(target)
-    log("Saved Chunker to %s" % target)
-    return target
+
+class CliCommand(list):
+    """The command that runs Chunker (e.g. [java, -jar, chunker-cli.jar]) and the environment it needs."""
+
+    def __init__(self, items: Sequence[str], env: Optional[Dict[str, str]] = None):
+        super().__init__(items)
+        self.env = env
+
+
+def _env_for(cli: Sequence[str]) -> Optional[Dict[str, str]]:
+    return getattr(cli, "env", None)
+
+
+def _native_launcher(path: Path) -> Path:
+    """Accept a native build's executable or the folder/.app it was unzipped to."""
+    if not path.is_dir():
+        return path
+    for relative in ("bin/chunker-cli", "chunker-cli.exe", "Contents/MacOS/chunker-cli",
+                     "chunker-cli/bin/chunker-cli", "chunker-cli/chunker-cli.exe", "chunker-cli.app/Contents/MacOS/chunker-cli"):
+        candidate = path / relative
+        if candidate.is_file():
+            return candidate
+    raise ChunkerError("cli_not_found", "CHUNKER_CLI points to the folder %s, which has no chunker-cli launcher in it." % path,
+                       "Point CHUNKER_CLI at a chunker-cli-<version>.jar or at the chunker-cli executable.")
 
 
 def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
-                progress: Optional[ProgressCallback] = None) -> Tuple[List[str], dict]:
+                progress: Optional[ProgressCallback] = None) -> Tuple[CliCommand, dict]:
     """Return (command prefix, info) used to run Chunker."""
     memory = memory or os.environ.get("CHUNKER_MEMORY")
+    if memory and not re.match(r"^\d+[kKmMgGtT]?$", memory):
+        raise ChunkerError("invalid_argument", "Memory must look like 4G, 8G or 4096M, not %r." % memory)
     configured = os.environ.get("CHUNKER_CLI")
     info: Dict[str, object] = {}
 
@@ -301,14 +387,17 @@ def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
         if not path.exists():
             raise ChunkerError("cli_not_found", "CHUNKER_CLI points to %s, which does not exist." % path)
         if path.suffix.lower() != ".jar":
-            # Native chunker-cli executable (or a test double). JVM flags are forwarded as-is.
+            # Native chunker-cli build (or a test double). Its launcher passes every argument to Chunker, so -Xmx
+            # would be rejected as an unknown option; JAVA_TOOL_OPTIONS reaches the bundled JVM instead.
+            path = _native_launcher(path)
             info.update(cli=str(path), kind="native")
             prefix = [sys.executable, str(path)] if path.suffix.lower() == ".py" else [str(path)]
+            env = None
             if memory:
-                # Native launchers pass arguments to Chunker, not the JVM, so use JAVA_TOOL_OPTIONS instead.
-                options = re.sub(r"\s*-Xmx\S+", "", os.environ.get("JAVA_TOOL_OPTIONS", ""))
-                os.environ["JAVA_TOOL_OPTIONS"] = (options + " -Xmx%s" % memory).strip()
-            return prefix, info
+                env = dict(os.environ)
+                options = re.sub(r"\s*-Xmx\S+", "", env.get("JAVA_TOOL_OPTIONS", ""))
+                env["JAVA_TOOL_OPTIONS"] = (options + " -Xmx%s" % memory).strip()
+            return CliCommand(prefix, env), info
         jar = path
     else:
         jar = find_local_jar(os.environ.get("CHUNKER_VERSION"))
@@ -330,7 +419,7 @@ def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
     if memory:
         prefix.append("-Xmx%s" % memory)
     prefix += ["-jar", str(jar)]
-    return prefix, info
+    return CliCommand(prefix), info
 
 
 # --------------------------------------------------------------------------------------
@@ -356,23 +445,34 @@ def list_formats(cli: Sequence[str]) -> dict:
     with tempfile.TemporaryDirectory(prefix="chunker-formats-") as tmp:
         proc = subprocess.run(
             list(cli) + ["-i", tmp, "-o", os.path.join(tmp, "out"), "-f", "?"],
-            capture_output=True, text=True, timeout=180,
+            capture_output=True, text=True, errors="replace", timeout=180, env=_env_for(cli),
         )
+    # picocli rejects the format before any conversion starts: exit code 2 and, on stderr,
+    # "Invalid value '?', should be one of the following values: INPUT, JAVA_1_8_8, ..., PREVIEW, SETTINGS"
     text = proc.stdout + "\n" + proc.stderr
     match = re.search(r"should be one of the following values:\s*(.+)", text)
     if not match:
         raise ChunkerError("formats_unavailable", "Could not read the list of formats from Chunker.",
-                           details={"output_tail": text.strip()[-2000:]})
+                           details={"exit_code": proc.returncode, "output_tail": text.strip()[-2000:]})
     ids = [item.strip().rstrip(".") for item in match.group(1).split(",") if item.strip()]
     java = sorted((f for f in ids if f.startswith("JAVA_")), key=_format_sort_key)
     bedrock = sorted((f for f in ids if f.startswith("BEDROCK_")), key=_format_sort_key)
-    other = [f for f in ids if f not in java and f not in bedrock]
+    other = [f for f in ids if f not in java and f not in bedrock and f not in INTERNAL_FORMATS]
     return {
         "java": java,
         "bedrock": bedrock,
         "other": other,
         "latest": {"java": java[-1] if java else None, "bedrock": bedrock[-1] if bedrock else None},
     }
+
+
+def _nearest(options: Sequence[str], wanted: Tuple[int, ...], count: int = 6) -> List[str]:
+    keyed = [(version_key(format_to_version(f) or ""), f) for f in options]
+    keyed.sort()
+    below = [f for key, f in keyed if key < wanted]
+    above = [f for key, f in keyed if key >= wanted]
+    half = count // 2
+    return below[-half:] + above[: count - min(half, len(below))]
 
 
 def resolve_format(spec: str, formats: dict) -> str:
@@ -385,6 +485,10 @@ def resolve_format(spec: str, formats: dict) -> str:
         return "INPUT"
     if upper in every:
         return upper
+    if upper in INTERNAL_FORMATS:
+        raise ChunkerError("format_not_supported",
+                           "%s is an internal format of Chunker's web app and does not produce a playable world." % upper,
+                           "Use 'java', 'bedrock' or a specific version such as 'bedrock 1.21.130'.")
 
     lowered = raw.lower().replace("_", " ").replace("-", " ")
     if "bedrock" in lowered or "mcpe" in lowered or "pocket" in lowered:
@@ -405,24 +509,28 @@ def resolve_format(spec: str, formats: dict) -> str:
 
     wanted = version_match.group(1)
     wanted_parts = version_key(wanted)
-    exact = [f for f in options if version_key(format_to_version(f) or "") == wanted_parts]
-    if exact:
-        return exact[-1]
-    # Prefix match, e.g. "java 1.20" -> the newest JAVA_1_20_x
-    prefixed = [f for f in options if version_key(format_to_version(f) or "")[: len(wanted_parts)] == wanted_parts]
-    if prefixed:
-        return prefixed[-1]
-    # Same minor line but the patch is not listed: use the closest lower one (format versions often
-    # cover a range, e.g. BEDROCK_R20_80 covers 1.20.80+).
-    lower = [f for f in options if version_key(format_to_version(f) or "") <= wanted_parts]
-    same_line = [f for f in lower if version_key(format_to_version(f) or "")[:2] == wanted_parts[:2]]
-    if same_line:
-        return same_line[-1]
+    attempts = [wanted_parts]
+    if edition == "bedrock" and wanted_parts[0] > 1:
+        attempts.append((1,) + wanted_parts)  # "bedrock 26.10" means Chunker's 1.26.10 (BEDROCK_R26_10)
+    for parts in attempts:
+        exact = [f for f in options if version_key(format_to_version(f) or "") == parts]
+        if exact:
+            return exact[-1]
+        # Prefix match, e.g. "java 1.20" -> the newest JAVA_1_20_x
+        prefixed = [f for f in options if version_key(format_to_version(f) or "")[: len(parts)] == parts]
+        if prefixed:
+            return prefixed[-1]
+        # Same minor line but the patch is not listed: use the closest lower one (format versions often
+        # cover a range, e.g. BEDROCK_R20_80 covers 1.20.80+).
+        lower = [f for f in options if version_key(format_to_version(f) or "") <= parts]
+        same_line = [f for f in lower if version_key(format_to_version(f) or "")[:2] == parts[:2]]
+        if len(parts) > 2 and same_line:
+            return same_line[-1]
     raise ChunkerError(
         "format_not_supported",
         "No %s output format matches version %s." % (edition.title(), wanted),
-        "Run the `formats` command to see the supported versions.",
-        {"closest": options[-5:]},
+        "Pick one of the formats in details.closest, or run the `formats` command to see them all.",
+        {"closest": _nearest(options, attempts[-1]), "oldest": options[0], "newest": options[-1]},
     )
 
 
@@ -461,6 +569,16 @@ class PreparedWorld:
         self.source = source
         self.path = path
         self._temp = temp
+
+    @property
+    def inner_path(self) -> Optional[str]:
+        """Where the world (level.dat) sits inside the given folder or archive, e.g. "saves/My World"; None at the top."""
+        base = self._temp if self._temp is not None else self.source
+        try:
+            relative = self.path.relative_to(base).as_posix()
+        except ValueError:
+            return None
+        return None if relative in ("", ".") else relative
 
     def close(self) -> None:
         if self._temp is not None:
@@ -524,6 +642,87 @@ def _is_inside(child: Path, parent: Path) -> bool:
 
 
 # --------------------------------------------------------------------------------------
+# Running Chunker
+# --------------------------------------------------------------------------------------
+
+
+def _run_streaming(args: Sequence[str], env: Optional[Dict[str, str]], on_line: Callable[[str, str], None],
+                   stdin_text: Optional[str] = None, timeout: Optional[float] = None,
+                   cancel: Optional[threading.Event] = None, stop: Optional[threading.Event] = None) -> Tuple[Optional[int], Optional[str]]:
+    """Run Chunker, calling on_line(stream, line) for every stdout/stderr line as it arrives.
+
+    The streams are read separately: the JVM writes them independently, so a shared pipe interleaves them mid-line.
+    Returns (exit code, None), or (None, "timeout" | "cancelled" | "stopped") if the process was killed.
+    `stop` is for callers that got what they needed (on_line sets it) and want the process gone.
+    """
+    proc = subprocess.Popen(list(args), stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1, env=env)
+    lines: "queue.Queue[Tuple[str, Optional[str]]]" = queue.Queue()
+
+    def pump(stream, name: str) -> None:
+        try:
+            for line in stream:
+                lines.put((name, line))
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put((name, None))
+
+    readers = [threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)]
+    for reader in readers:
+        reader.start()
+    if stdin_text is not None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout if timeout else None
+    killed: Optional[str] = None
+    open_streams = 2
+    try:
+        while open_streams:
+            if cancel is not None and cancel.is_set():
+                killed = "cancelled"
+            elif stop is not None and stop.is_set():
+                killed = "stopped"
+            elif deadline is not None and time.monotonic() > deadline:
+                killed = "timeout"
+            if killed:
+                proc.kill()
+                break
+            try:
+                name, line = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                open_streams -= 1
+            else:
+                on_line(name, line.rstrip("\r\n"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        code = proc.wait()
+        for reader in readers:
+            reader.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr, proc.stdin):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return (None, killed) if killed else (code, None)
+
+
+def _is_jvm_notice(line: str) -> bool:
+    # "Picked up JAVA_TOOL_OPTIONS: ..." / "Picked up _JAVA_OPTIONS: ..." are printed by the JVM, not Chunker.
+    return line.startswith("Picked up ")
+
+
+# --------------------------------------------------------------------------------------
 # Detect
 # --------------------------------------------------------------------------------------
 
@@ -538,66 +737,56 @@ def detect_world(cli: Sequence[str], source: str, timeout: float = 180) -> dict:
             "anonymousId": str(uuid.uuid4()),
             "inputPath": str(world.path),
         }
-        proc = subprocess.Popen(list(cli) + ["messenger"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
-        lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        found: Dict[str, dict] = {}
+        stderr_tail: List[str] = []
+        answered = threading.Event()
 
-        def pump() -> None:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                lines.put(line)
-            lines.put(None)
+        def on_line(stream: str, line: str) -> None:
+            if stream == "stderr":
+                if not _is_jvm_notice(line):
+                    stderr_tail.append(line)
+                    del stderr_tail[:-40]
+                return
+            if not line.startswith("{"):
+                return
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                return
+            # Messenger answers {"type":"response","requestId":...,"output":{"input":{...},...}}
+            # or {"type":"error","requestId":...,"error":"World format is not supported.",...}
+            if parsed.get("requestId") == request_id and parsed.get("type") in ("response", "error"):
+                found["message"] = parsed
+                answered.set()
 
-        threading.Thread(target=pump, daemon=True).start()
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(request) + "\n")
-        proc.stdin.close()
-
-        deadline = time.monotonic() + timeout
-        message = None
-        try:
-            while time.monotonic() < deadline:
-                try:
-                    line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
-                except queue.Empty:
-                    break
-                if line is None:
-                    break
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except ValueError:
-                    continue
-                if parsed.get("requestId") in (request_id, None) and parsed.get("type") in ("response", "error"):
-                    message = parsed
-                    break
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-
+        # The messenger exits by itself when stdin closes; stop it as soon as it has answered anyway.
+        code, killed = _run_streaming(list(cli) + ["messenger"], _env_for(cli), on_line,
+                                      stdin_text=json.dumps(request) + "\n", timeout=timeout, stop=answered)
+        message = found.get("message")
         if message is None:
-            stderr = proc.stderr.read() if proc.stderr else ""
+            if killed == "timeout":
+                raise ChunkerError("timeout", "Chunker did not answer within %s seconds." % timeout)
             raise ChunkerError("detect_failed", "Chunker did not report the world's version.",
-                               details={"stderr_tail": stderr.strip()[-2000:]})
+                               details={"exit_code": code, "stderr_tail": "\n".join(stderr_tail)[-2000:]})
         if message.get("type") == "error":
             raise ChunkerError("unsupported_world", message.get("error") or "World format is not supported.",
-                               "Check that this is a complete Java or Bedrock world and that this Chunker version supports it.")
+                               "Check that this is a complete Java or Bedrock world (Bedrock worlds need their db "
+                               "folder) and that this Chunker version supports it.")
 
         output = message.get("output") or {}
         detected = output.get("input") or {}
-        return {
+        result = {
             "ok": True,
-            "world": str(world.source),
-            "world_root": str(world.path) if world.path != world.source else None,
+            "world": str(world.source.resolve()),
             "edition": (detected.get("type") or "").lower() or None,
             "format": detected.get("id"),
             "version": detected.get("version"),
             "label": detected.get("label"),
             "warnings": output.get("warnings"),
         }
+        if world.inner_path:
+            result["world_folder"] = world.inner_path
+        return result
 
 
 # --------------------------------------------------------------------------------------
@@ -605,15 +794,21 @@ def detect_world(cli: Sequence[str], source: str, timeout: float = 180) -> dict:
 # --------------------------------------------------------------------------------------
 
 
-def _json_option(value: Optional[str]) -> Optional[str]:
-    """Accept a JSON string or a path to a JSON file; return what Chunker's CLI expects."""
+def _json_option(value) -> Optional[str]:
+    """Accept a JSON object (as text or a dict) or a path to a JSON file; return what Chunker's CLI expects.
+
+    Chunker treats an argument as inline JSON only if it starts with "{"; anything else is read as a file path.
+    """
     if value is None:
         return None
-    if isinstance(value, (dict, list)):
+    if isinstance(value, dict):
         return json.dumps(value)
+    if not isinstance(value, str):
+        raise ValueError("Settings must be a JSON object or a path to a .json file, not %s." % type(value).__name__)
     stripped = value.strip()
     if stripped.startswith("{") or stripped.startswith("["):
-        json.loads(stripped)  # validate early with a readable error
+        if not isinstance(json.loads(stripped), dict):  # validate early with a readable error
+            raise ValueError("Settings must be a JSON object ({...}), not %s." % stripped[:40])
         return stripped
     path = Path(stripped).expanduser()
     if not path.is_file():
@@ -650,6 +845,10 @@ def build_pruning(keep_area: Sequence[int], dimension: str = "overworld") -> str
     return json.dumps({"configs": {dim: {"include": True, "regions": [region]}}})
 
 
+def _mapping_key(kind: str) -> str:
+    return kind.strip().lower().replace(" ", "_")
+
+
 def convert_world(
     cli: Sequence[str],
     source: str,
@@ -663,6 +862,7 @@ def convert_world(
     keep_original_nbt: bool = False,
     timeout: Optional[float] = None,
     progress: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
 ) -> dict:
     """Convert a world. `output` may be a folder, or a .mcworld/.zip file to create."""
     out_path = Path(output).expanduser()
@@ -686,6 +886,9 @@ def convert_world(
                            "Use a folder or a .zip output for Java worlds.")
 
     settings = dict(settings or {})
+    unknown = sorted(set(settings) - set(CLI_FLAGS))
+    if unknown:
+        raise ValueError("Unknown settings %s; expected some of %s." % (", ".join(unknown), ", ".join(CLI_FLAGS)))
     if converter_flags:
         base = _load_json_object(settings.get("converter_settings"))
         base.update(converter_flags)
@@ -694,92 +897,107 @@ def convert_world(
         if settings.get("pruning"):
             raise ChunkerError("conflicting_options", "Use either keep_area or a pruning settings file, not both.")
         settings["pruning"] = build_pruning(keep_area, keep_area_dimension)
+    option_args: List[str] = []
+    for key, flag in CLI_FLAGS.items():
+        value = _json_option(settings.get(key))
+        if value is not None:
+            option_args += [flag, value]
+    if keep_original_nbt:
+        option_args.append("--keepOriginalNBT")
 
     with prepare_world(source) as world:
         work_dir = Path(tempfile.mkdtemp(prefix="chunker-output-")) if archive_kind else None
         target_dir = (work_dir / "world") if work_dir else out_path
         target_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        args = list(cli) + ["-i", str(world.path), "-o", str(target_dir), "-f", resolved_format]
-        for key, flag in CLI_FLAGS.items():
-            value = _json_option(settings.get(key))
-            if value is not None:
-                args += [flag, value]
-        if keep_original_nbt:
-            args.append("--keepOriginalNBT")
-
+        args = list(cli) + ["-i", str(world.path), "-o", str(target_dir), "-f", resolved_format] + option_args
         log("Running: %s" % " ".join(a if len(a) < 120 else a[:117] + "..." for a in args))
         started = time.monotonic()
         tail: List[str] = []
-        summary_line = None
-        completed = False
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        timed_out = threading.Event()
-        watchdog = None
-        if timeout:
-            def stop() -> None:
-                timed_out.set()
-                proc.kill()
-            watchdog = threading.Timer(timeout, stop)
-            watchdog.daemon = True
-            watchdog.start()
+        state: Dict[str, Optional[str]] = {"summary": None, "failure": None, "cause": None, "first_error": None}
+        missing: Dict[str, List[str]] = {}
+        completed = threading.Event()
+
+        def on_line(stream: str, line: str) -> None:
+            if not line.strip() or _is_jvm_notice(line):
+                return
+            if stream == "stdout":
+                pct = re.match(r"^(\d+(?:[.,]\d+)?)%$", line.strip())  # "45.23%" ("45,23%" in some locales)
+                if pct:
+                    if progress:
+                        progress(float(pct.group(1).replace(",", ".")) / 100.0, "Converting")
+                    return
+                if line.startswith("Converting from "):
+                    state["summary"] = line
+                    if progress:
+                        progress(0.0, line)
+                elif line.startswith("Conversion complete!"):
+                    completed.set()
+            else:
+                gap = MISSING_MAPPING.match(line)
+                if gap:  # expected noise: summarised in the result instead of flooding the log
+                    ids = missing.setdefault(_mapping_key(gap.group(1)), [])
+                    identifier = gap.group(2) if len(gap.group(2)) <= 160 else gap.group(2)[:157] + "..."
+                    if identifier not in ids:
+                        ids.append(identifier)
+                    return
+                if state["failure"] is None and any(line.startswith(known) for known, _, _ in KNOWN_FAILURES):
+                    state["failure"] = line
+                if line.startswith("Caused by: "):
+                    state["cause"] = line[len("Caused by: "):]
+                elif state["first_error"] is None and not line.startswith(("\tat ", "\t...", "Usage:", " ")):
+                    state["first_error"] = line
+            tail.append(line)
+            del tail[:-60]
+            log(line)
 
         def cleanup_partial() -> None:
             if work_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
             elif not existed_before and out_path.is_dir():
                 shutil.rmtree(out_path, ignore_errors=True)
+            elif existed_before and out_path.is_dir():  # the user's empty folder: empty it again
+                for child in out_path.iterdir():
+                    shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
 
         try:
-            assert proc.stdout is not None
-            for raw in proc.stdout:
-                line = raw.rstrip()
-                if not line or line.startswith("Picked up "):  # JVM environment notices
-                    continue
-                pct = re.match(r"^(\d+(?:[.,]\d+)?)%$", line)  # "45.23%" (or "45,23%" in some locales)
-                if pct:
-                    if progress:
-                        progress(float(pct.group(1).replace(",", ".")) / 100.0, "Converting")
-                    continue
-                tail.append(line)
-                del tail[:-60]
-                log(line)
-                if line.startswith("Converting from "):
-                    summary_line = line
-                    if progress:
-                        progress(0.0, line)
-                if line.startswith("Conversion complete!"):
-                    completed = True
-            code = proc.wait()
+            code, killed = _run_streaming(args, _env_for(cli), on_line, timeout=timeout, cancel=cancel)
         except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
             cleanup_partial()
             raise
-        finally:
-            if watchdog:
-                watchdog.cancel()
 
         elapsed = round(time.monotonic() - started, 1)
         log_tail = "\n".join(tail[-25:])
-        if timed_out.is_set():
+        if killed == "timeout":
             cleanup_partial()
-            raise ChunkerError("timeout", "The conversion took longer than %s seconds and was stopped." % timeout)
-        if code == 12:
+            raise ChunkerError("timeout", "The conversion took longer than %s seconds and was stopped." % timeout,
+                               "Run it again with a longer (or no) timeout, or convert part of the world with keep_area.")
+        if killed == "cancelled":
             cleanup_partial()
-            hint = "Give Java more memory, e.g. --memory 8G (or CHUNKER_MEMORY=8G)."
+            raise ChunkerError("cancelled", "The conversion was cancelled.")
+        if code == 12:  # CLI.java exits with 12 on OutOfMemoryError
+            cleanup_partial()
+            hint = "Give Java more memory, e.g. --memory 8G (or CHUNKER_MEMORY=8G), or convert part of the world with --keep-area."
             raise ChunkerError("out_of_memory", "Chunker ran out of memory.", hint, {"log_tail": log_tail})
-        if code != 0 or not completed:
+        if code != 0 or not completed.is_set():
+            # Chunker releases up to 1.22.1 exit with 0 even when they find no reader, so a missing
+            # "Conversion complete!" line counts as a failure too.
             cleanup_partial()
-            message = "Chunker could not convert the world."
-            for line in tail:
-                if line.startswith("Failed") or "not available" in line or "Exception" in line:
-                    message = line
-                    break
-            raise ChunkerError("conversion_failed", message,
-                               "Run `detect` on the input to check it is a supported world, and read log_tail.",
-                               {"exit_code": code, "log_tail": log_tail})
+            error, message, hint = "conversion_failed", "Chunker could not convert the world.", \
+                "Read details.log_tail. If the world opens fine in Minecraft, this may be a Chunker bug worth reporting."
+            if state["failure"]:
+                message = state["failure"]
+                for known, known_error, known_hint in KNOWN_FAILURES:
+                    if message.startswith(known):
+                        error, hint = known_error, known_hint
+                        break
+                if error == "invalid_settings" and state["cause"]:
+                    message = "%s %s" % (message, state["cause"].split(": ", 1)[-1])
+            elif code == 2 and state["first_error"]:  # picocli rejected an argument
+                error, message, hint = "invalid_argument", state["first_error"], "Check the options passed to Chunker."
+            elif state["cause"] or state["first_error"]:
+                message = "Chunker failed: %s" % (state["cause"] or state["first_error"])
+            raise ChunkerError(error, message, hint, {"exit_code": code, "log_tail": log_tail})
 
         result_path = out_path
         if archive_kind:
@@ -791,11 +1009,18 @@ def convert_world(
         size = out_path.stat().st_size if out_path.is_file() else sum(
             f.stat().st_size for f in out_path.rglob("*") if f.is_file())
         source_desc = target_desc = None
-        if summary_line:
-            match = re.match(r"^Converting from (\S+) (\S+) to (\S+) (\S+)", summary_line)
+        if state["summary"]:
+            match = re.match(r"^Converting from (.+?) (\S+) to (.+?) (\S+)$", state["summary"])
             if match:
                 source_desc = "%s %s" % (match.group(1), match.group(2))
                 target_desc = "%s %s" % (match.group(3), match.group(4))
+        notes = [
+            "Entities (except paintings and item frames) and structure data (villages, strongholds) are not converted.",
+            "Open the converted world in a copy first and check it before replacing anything.",
+        ]
+        if missing:
+            notes.append("missing_mappings lists identifiers Chunker had no mapping for; those things were skipped or "
+                         "replaced. Entities are expected there; custom blocks need block_mappings.")
         return {
             "ok": True,
             "input": str(world.source.resolve()),
@@ -806,11 +1031,9 @@ def convert_world(
             "to": target_desc,
             "seconds": elapsed,
             "output_bytes": size,
+            "missing_mappings": {kind: ids[:50] for kind, ids in sorted(missing.items())},
             "log_tail": log_tail,
-            "notes": [
-                "Entities (except paintings and item frames) and structure data (villages, strongholds) are not converted.",
-                "Open the converted world in a copy first and check it before replacing anything.",
-            ],
+            "notes": notes,
         }
 
 

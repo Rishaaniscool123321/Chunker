@@ -38,7 +38,9 @@ In the commands below, `TOOL` means `python3 <this skill's folder>/scripts/chunk
    - Output ending in `.zip` produces an archive with the world folder inside (good for Java worlds or sharing).
    - Any other path produces a plain world folder.
 6. **Report back**: what was converted (`from` → `to` in the result), where the output is, how to open it
-   (see below), and the limitations. Deliver the output file to the user if you're in a chat app.
+   (see below), and the limitations. `missing_mappings` lists identifiers Chunker had no mapping for (skipped or
+   replaced): entities there are expected; mention blocks or items there, since custom content needs block mappings.
+   Deliver the output file to the user if you're in a chat app.
 
 Large worlds can take several minutes. Pass `--memory 8G` (before the command: `TOOL --memory 8G convert ...`)
 if a conversion fails with `out_of_memory`.
@@ -94,7 +96,8 @@ Close Minecraft before converting a world it has open.
 
 - The sandbox needs **Java 17+**. Check with `java -version`. If Java is missing and can't be installed, say so and
   suggest a local agent (Claude Code, Codex CLI, Gemini CLI), the desktop Chunker app, or https://chunker.app.
-- If the sandbox can't reach GitHub, ask the user to upload `chunker-cli-<version>.jar` from
+- The tool downloads from `api.github.com` (with checksum) or, if only `github.com` is reachable, straight from the
+  release download URL. If the sandbox can't reach GitHub at all, ask the user to upload `chunker-cli-<version>.jar` from
   https://github.com/HiveGamesOSS/Chunker/releases. The tool finds jars in the working directory, next to the
   script, and in common upload folders such as `/mnt/data` and `/mnt/user-data/uploads`. You can also set `CHUNKER_CLI=/path/to/jar`.
 - Upload limits make huge worlds impractical in chat; suggest `--keep-area` or a local run for those.
@@ -108,8 +111,11 @@ Every failure prints `{"ok": false, "error": <code>, "message": ..., "hint": ...
 |---|---|
 | `java_missing`, `java_too_old` | Install Java 17+ (Temurin 21 recommended) or set `JAVA_HOME`. |
 | `download_failed`, `cli_not_found` | Provide the jar manually (see above) or set `CHUNKER_CLI`. |
-| `not_a_world`, `unsupported_world` | Check the path points at a real world (has `level.dat`); Bedrock needs its `db` folder. |
-| `ambiguous_format`, `format_not_supported` | Ask which edition/version; run `TOOL formats`. |
+| `not_a_world`, `unsupported_world`, `bad_archive` | Check the path points at a real world (has `level.dat`); Bedrock needs its `db` folder. |
+| `ambiguous_format`, `format_not_supported` | Ask which edition/version; `details.closest` lists nearby formats, `TOOL formats` lists all. |
+| `keep_original_nbt_mismatch` | `--keep-original-nbt` only works when input and output are the same edition; drop it. |
+| `invalid_argument`, `invalid_settings`, `settings_not_found` | Fix the option or JSON named in `message` (settings must be JSON objects; see references/settings.md). |
+| `timeout`, `cancelled` | The conversion was stopped and its partial output removed; rerun if wanted. |
 | `output_exists`, `output_inside_input` | Pick a fresh output path. Never delete the user's files to make room without asking. |
 | `out_of_memory` | Retry with `--memory 8G` (or more), or convert part of the world with `--keep-area`. |
 | `conversion_failed` | Read `details.log_tail`; check the world opens in the game; report the problem upstream if it's a Chunker bug. |

@@ -36,6 +36,7 @@ SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 _write_lock = threading.Lock()
 _workers = []
+_cancel_events = {}  # request id -> threading.Event, set by notifications/cancelled
 
 SETTINGS_SCHEMA = {
     "type": "object",
@@ -105,6 +106,8 @@ TOOLS = [
                 "skip_items": {"type": "boolean", "description": "Don't convert items in containers/inventories."},
                 "skip_block_connections": {"type": "boolean", "description": "Skip fence/wall/pane connection fix-ups."},
                 "discard_empty_chunks": {"type": "boolean"},
+                "no_compact": {"type": "boolean", "description": "Skip the final LevelDB compaction of Bedrock output "
+                               "(faster, larger files)."},
                 "keep_original_nbt": {"type": "boolean", "description": "Only when the output edition equals the input."},
                 "settings": SETTINGS_SCHEMA,
             },
@@ -147,7 +150,7 @@ def make_progress(token):
     return report
 
 
-def call_tool(name: str, args: dict, progress) -> dict:
+def call_tool(name: str, args: dict, progress, cancel=None) -> dict:
     memory = args.get("memory")
     cli, info = ct.resolve_cli(memory=memory, progress=progress)
 
@@ -169,6 +172,8 @@ def call_tool(name: str, args: dict, progress) -> dict:
         for arg, (key, value) in mapping.items():
             if args.get(arg):
                 flags[key] = value
+        if args.get("no_compact"):
+            flags["enableCompact"] = False
         return ct.convert_world(
             cli,
             args["input_path"],
@@ -180,16 +185,17 @@ def call_tool(name: str, args: dict, progress) -> dict:
             keep_area_dimension=args.get("keep_area_dimension") or "overworld",
             keep_original_nbt=bool(args.get("keep_original_nbt")),
             progress=progress,
+            cancel=cancel,
         )
     raise ct.ChunkerError("unknown_tool", "Unknown tool: %s" % name)
 
 
-def handle_tool_call(request_id, params: dict) -> None:
+def handle_tool_call(request_id, params: dict, cancel: threading.Event) -> None:
     name = params.get("name")
     args = params.get("arguments") or {}
     progress = make_progress((params.get("_meta") or {}).get("progressToken"))
     try:
-        payload = call_tool(name, args, progress)
+        payload = call_tool(name, args, progress, cancel)
         response = result_content(payload)
     except ct.ChunkerError as error:
         response = result_content(error.to_dict(), is_error=True)
@@ -198,6 +204,10 @@ def handle_tool_call(request_id, params: dict) -> None:
     except Exception as error:  # keep the server alive whatever happens
         traceback.print_exc(file=sys.stderr)
         response = result_content({"ok": False, "error": "internal_error", "message": str(error)}, is_error=True)
+    finally:
+        _cancel_events.pop(request_id, None)
+    if cancel.is_set():
+        return  # the client cancelled this request, so it expects no response
     send({"jsonrpc": "2.0", "id": request_id, "result": response})
 
 
@@ -207,7 +217,11 @@ def handle(message: dict) -> None:
     params = message.get("params") or {}
 
     if request_id is None:
-        return  # notifications (initialized, cancelled, ...) need no reply
+        if method == "notifications/cancelled":
+            event = _cancel_events.get(params.get("requestId"))
+            if event is not None:
+                event.set()  # stops the Chunker process and removes partial output
+        return  # notifications need no reply
 
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -229,7 +243,9 @@ def handle(message: dict) -> None:
         send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
     elif method == "tools/call":
         # Conversions can take minutes, so run them off the read loop to keep answering pings.
-        worker = threading.Thread(target=handle_tool_call, args=(request_id, params), daemon=True)
+        cancel = threading.Event()
+        _cancel_events[request_id] = cancel
+        worker = threading.Thread(target=handle_tool_call, args=(request_id, params, cancel), daemon=True)
         _workers.append(worker)
         worker.start()
     elif method in ("resources/list", "prompts/list"):

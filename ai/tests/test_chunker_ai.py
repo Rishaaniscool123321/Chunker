@@ -10,8 +10,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +33,7 @@ import chunker_tool as ct  # noqa: E402
 def make_world(base: Path, bedrock: bool) -> Path:
     base.mkdir(parents=True, exist_ok=True)
     (base / "level.dat").write_bytes(b"x")
-    (base / ("db" if bedrock else "region")).mkdir()
+    (base / ("db" if bedrock else "region")).mkdir(exist_ok=True)
     return base
 
 
@@ -52,8 +56,7 @@ class ToolTests(unittest.TestCase):
         formats = ct.list_formats(self.cli)
         self.assertEqual(formats["latest"]["java"], "JAVA_26_4")
         self.assertEqual(formats["latest"]["bedrock"], "BEDROCK_R26_70")
-        self.assertIn("PREVIEW", formats["other"])
-        self.assertNotIn("INPUT", formats["java"])
+        self.assertEqual(formats["other"], ["INPUT"])  # PREVIEW/SETTINGS are internal writers, not worlds
 
     def test_resolve_format(self):
         f = ct.list_formats(self.cli)
@@ -68,13 +71,20 @@ class ToolTests(unittest.TestCase):
             "1.20.85 bedrock": "BEDROCK_R20_80",  # same line, closest lower
             "JAVA_1_12_2": "JAVA_1_12_2",
             "input": "INPUT",
+            "bedrock 26.10": "BEDROCK_R26_10",   # Chunker calls it 1.26.10
+            "bedrock 1.26.75": "BEDROCK_R26_70",
         }
         for spec, expected in cases.items():
             self.assertEqual(ct.resolve_format(spec, f), expected, spec)
         with self.assertRaises(ct.ChunkerError):
             ct.resolve_format("1.20", f)  # no edition
-        with self.assertRaises(ct.ChunkerError):
+        with self.assertRaises(ct.ChunkerError) as ctx:
             ct.resolve_format("java 1.5", f)
+        self.assertEqual(ctx.exception.details["oldest"], "JAVA_1_12_2")
+        self.assertIn("JAVA_1_12_2", ctx.exception.details["closest"])
+        with self.assertRaises(ct.ChunkerError) as ctx:
+            ct.resolve_format("PREVIEW", f)
+        self.assertEqual(ctx.exception.code, "format_not_supported")
 
     def test_format_to_version(self):
         self.assertEqual(ct.format_to_version("BEDROCK_R21_130"), "1.21.130")
@@ -124,6 +134,26 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["edition"], "java")
         self.assertEqual(out["format"], "JAVA_1_20_5")
+        self.assertNotIn("world_folder", out)
+
+    def test_detect_nested_archive(self):
+        nested = make_world(self.tmp / "src" / "saves" / "My World", bedrock=True)
+        archive = self.tmp / "upload.zip"
+        ct._zip_dir(self.tmp / "src", archive, None)
+        code, out = self.run_tool("detect", str(archive))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["edition"], "bedrock")
+        self.assertEqual(out["world_folder"], "saves/My World")
+        self.assertEqual(out["world"], str(archive.resolve()))
+        self.assertTrue(nested.exists())
+
+    def test_detect_unsupported(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        with self.broken_world() as broken:
+            with self.assertRaises(ct.ChunkerError) as ctx:
+                ct.detect_world(self.cli, str(broken))
+        self.assertEqual(ctx.exception.code, "unsupported_world")
+        self.assertTrue(world.exists())
 
     # ---- convert -------------------------------------------------------------------
     def test_convert_java_to_mcworld(self):
@@ -160,7 +190,8 @@ class ToolTests(unittest.TestCase):
         code, result = self.run_tool("convert", str(archive), str(out), "-f", "JAVA_1_20_5")
         self.assertEqual(code, 0, result)
         self.assertTrue((out / "level.dat").exists())
-        self.assertEqual(result["to"], "Java JAVA_1_20_5")
+        self.assertEqual(result["from"], "Bedrock 1.20.80")
+        self.assertEqual(result["to"], "Java 1.20.5")
 
     def test_refuses_existing_output_and_mcworld_for_java(self):
         world = make_world(self.tmp / "w", bedrock=False)
@@ -175,10 +206,9 @@ class ToolTests(unittest.TestCase):
         code, result = self.run_tool("convert", str(world), str(world / "inside"), "-f", "bedrock")
         self.assertEqual(result["error"], "output_inside_input")
 
-    def test_failure_detected_even_with_exit_code_zero(self):
-        # Input with level.dat passes our check, but the fake CLI can't read a world missing in -i
-        # Simulate the CLI's "no reader" path by deleting level.dat after preparation.
-        world = make_world(self.tmp / "w", bedrock=False)
+    @contextmanager
+    def broken_world(self):
+        """A world that passes our level.dat check but that Chunker can't read."""
         real_prepare = ct.prepare_world
 
         def prepare_then_break(source):
@@ -188,13 +218,119 @@ class ToolTests(unittest.TestCase):
 
         ct.prepare_world = prepare_then_break
         try:
-            with self.assertRaises(ct.ChunkerError) as ctx:
-                ct.convert_world(self.cli, str(world), str(self.tmp / "out"), "JAVA_1_20_5")
+            yield make_world(self.tmp / "broken", bedrock=False)
         finally:
             ct.prepare_world = real_prepare
-        self.assertEqual(ctx.exception.code, "conversion_failed")
-        self.assertIn("Failed to find suitable reader", ctx.exception.message)
-        self.assertFalse((self.tmp / "out").exists(), "partial output should be removed")
+
+    def test_unreadable_world_fails_with_new_and_legacy_exit_codes(self):
+        for legacy in ("0", "1"):  # releases up to 1.22.1 exit 0 here, so the missing "Conversion complete!" matters
+            os.environ["FAKE_CHUNKER_LEGACY"] = legacy
+            try:
+                with self.broken_world() as world, self.assertRaises(ct.ChunkerError) as ctx:
+                    ct.convert_world(self.cli, str(world), str(self.tmp / "out"), "JAVA_1_20_5")
+            finally:
+                del os.environ["FAKE_CHUNKER_LEGACY"]
+            self.assertEqual(ctx.exception.code, "unsupported_world")
+            self.assertEqual(ctx.exception.details["exit_code"], 0 if legacy == "1" else 1)
+            self.assertIn("Failed to find suitable reader", ctx.exception.message)
+            self.assertFalse((self.tmp / "out").exists(), "partial output should be removed")
+
+    def test_keep_original_nbt_across_editions(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o"), "-f", "bedrock", "--keep-original-nbt")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "keep_original_nbt_mismatch")
+        self.assertFalse((self.tmp / "o").exists())
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o2"), "-f", "INPUT", "--keep-original-nbt")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["to"], "Java 1.20.5")
+
+    def test_missing_mappings_summarised_and_progress_parsed(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        seen = []
+        result = ct.convert_world(self.cli, str(world), str(self.tmp / "o"), "bedrock",
+                                  progress=lambda fraction, message: seen.append(fraction))
+        self.assertEqual(result["missing_mappings"], {"block_entity": ["minecraft:custom_thing"],
+                                                      "entity": ["VILLAGER", "COW"]})
+        self.assertNotIn("Missing", result["log_tail"])
+        self.assertNotIn("Picked up", result["log_tail"])
+        self.assertEqual(seen[-1], 1.0)
+        self.assertEqual(sorted(seen), seen)
+
+    def test_settings_rejected_by_chunker(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o"), "-f", "java",
+                                     "--biome-mappings", '{"minecraft:nope": "minecraft:plains"}')
+        self.assertEqual(result["error"], "invalid_settings")
+        self.assertIn("Failed to parse biome mappings.", result["message"])
+        self.assertIn('Unknown input biome for mapping "minecraft:nope"', result["message"])
+
+    def test_settings_must_be_objects(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o"), "-f", "java", "--pruning", "[1]")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"], "invalid_argument")
+
+    def test_crash_reports_cause(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        env = dict(self.env, FAKE_CHUNKER_FAIL="crash")
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o"), "-f", "java", env=env)
+        self.assertEqual(result["error"], "conversion_failed")
+        self.assertIn("Region file is corrupt", result["message"])
+        self.assertFalse((self.tmp / "o").exists(), "partial output should be removed")
+
+    def test_existing_empty_output_folder_is_used_and_emptied_on_failure(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        out = self.tmp / "empty_out"
+        out.mkdir()
+        env = dict(self.env, FAKE_CHUNKER_FAIL="crash")
+        self.run_tool("convert", str(world), str(out), "-f", "java", env=env)
+        self.assertTrue(out.is_dir())
+        self.assertEqual(list(out.iterdir()), [])
+        code, result = self.run_tool("convert", str(world), str(out), "-f", "java")
+        self.assertEqual(code, 0, result)
+
+    def test_timeout_and_cancel_stop_chunker(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        os.environ["FAKE_CHUNKER_SLOW"] = "3"
+        try:
+            started = time.monotonic()
+            with self.assertRaises(ct.ChunkerError) as ctx:
+                ct.convert_world(self.cli, str(world), str(self.tmp / "o1"), "java", timeout=0.5)
+            self.assertEqual(ctx.exception.code, "timeout")
+            cancel = threading.Event()
+            threading.Timer(0.5, cancel.set).start()
+            with self.assertRaises(ct.ChunkerError) as ctx:
+                ct.convert_world(self.cli, str(world), str(self.tmp / "o2.mcworld"), "bedrock", cancel=cancel)
+            self.assertEqual(ctx.exception.code, "cancelled")
+            self.assertLess(time.monotonic() - started, 5)
+        finally:
+            del os.environ["FAKE_CHUNKER_SLOW"]
+        self.assertFalse((self.tmp / "o1").exists())
+        self.assertFalse((self.tmp / "o2.mcworld").exists())
+
+    def test_native_memory_goes_through_java_tool_options(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        env = dict(self.env, JAVA_TOOL_OPTIONS="-Dproxy=1 -Xmx1G")
+        code, result = self.run_tool("--memory", "6G", "convert", str(world), str(self.tmp / "o"), "-f", "java", env=env)
+        self.assertEqual(code, 0, result)  # the fake rejects unknown options such as -Xmx6G, like picocli
+        recorded = json.loads((self.tmp / "o" / "converted_with.json").read_text())
+        self.assertEqual(recorded["java_tool_options"], "-Dproxy=1 -Xmx6G")
+        before = os.environ.get("JAVA_TOOL_OPTIONS")
+        cli, _ = ct.resolve_cli(allow_download=False, memory="2G")
+        self.assertIn("-Xmx2G", cli.env["JAVA_TOOL_OPTIONS"])
+        self.assertEqual(os.environ.get("JAVA_TOOL_OPTIONS"), before, "must not leak into this process")
+        with self.assertRaises(ct.ChunkerError):
+            ct.resolve_cli(allow_download=False, memory="lots")
+
+    def test_native_build_folder(self):
+        for relative in ("bin/chunker-cli", "chunker-cli.exe", "Contents/MacOS/chunker-cli"):
+            folder = self.tmp / relative.replace("/", "_")
+            (folder / relative).parent.mkdir(parents=True)
+            (folder / relative).write_text("")
+            self.assertEqual(ct._native_launcher(folder), folder / relative)
+        with self.assertRaises(ct.ChunkerError):
+            ct._native_launcher(self.tmp / "bin_chunker-cli" / "bin")
 
     def test_out_of_memory(self):
         world = make_world(self.tmp / "w", bedrock=False)
@@ -220,6 +356,85 @@ class ToolTests(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertFalse(out["ok"])
         self.assertIn(out["error"], ("cli_not_found", "java_missing", "java_too_old"))
+
+
+class FakeGitHub(BaseHTTPRequestHandler):
+    """Serves the two GitHub endpoints download_cli uses: the releases API and the asset download."""
+    jar = b""
+    digest = ""
+    api_status = 200
+
+    def do_GET(self):
+        if self.path.startswith("/repos/"):
+            if self.api_status != 200:
+                self.send_error(self.api_status)
+                return
+            body = json.dumps({"tag_name": "9.9.9", "assets": [
+                {"name": "chunker-cli-9.9.9.jar", "size": len(self.jar), "digest": "sha256:" + self.digest,
+                 "browser_download_url": "http://%s:%d/download/9.9.9/chunker-cli-9.9.9.jar" % self.server.server_address}
+            ]}).encode()
+        elif self.path == "/download/9.9.9/chunker-cli-9.9.9.jar":
+            body = self.jar
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import io
+        self.tmp = Path(tempfile.mkdtemp())
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF", "Main-Class: x\n")
+        FakeGitHub.jar = buffer.getvalue()
+        FakeGitHub.digest = hashlib.sha256(FakeGitHub.jar).hexdigest()
+        FakeGitHub.api_status = 200
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        self.saved = (ct.GITHUB_API, ct.GITHUB_URL, ct.RELEASES_URL, dict(os.environ))
+        ct.GITHUB_API, ct.GITHUB_URL, ct.RELEASES_URL = base, base, base
+        os.environ["CHUNKER_HOME"] = str(self.tmp / "cache")
+        os.environ.pop("CHUNKER_VERSION", None)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        ct.GITHUB_API, ct.GITHUB_URL, ct.RELEASES_URL, environ = self.saved
+        os.environ.clear()
+        os.environ.update(environ)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_download_verifies_checksum_and_caches(self):
+        path = ct.download_cli()
+        self.assertEqual(path, self.tmp / "cache" / "chunker-cli-9.9.9.jar")
+        self.assertEqual(path.read_bytes(), FakeGitHub.jar)
+        self.assertEqual(ct.find_local_jar(), path)
+        self.assertEqual(ct.download_cli(), path)  # cached: no second download
+
+    def test_checksum_mismatch(self):
+        FakeGitHub.digest = "0" * 64
+        with self.assertRaises(ct.ChunkerError) as ctx:
+            ct.download_cli()
+        self.assertEqual(ctx.exception.code, "checksum_mismatch")
+        self.assertEqual(list((self.tmp / "cache").iterdir()), [])
+
+    def test_falls_back_to_direct_download_when_api_is_blocked(self):
+        FakeGitHub.api_status = 403  # rate limited, or a sandbox that only allows github.com downloads
+        path = ct.download_cli(version="v9.9.9")  # a leading v is tolerated; tags are bare
+        self.assertEqual(path.name, "chunker-cli-9.9.9.jar")
+        with self.assertRaises(ct.ChunkerError) as ctx:
+            ct.download_cli(version="1.0.0")
+        self.assertEqual(ctx.exception.code, "download_failed")
 
 
 class McpTests(unittest.TestCase):
@@ -269,6 +484,32 @@ class McpTests(unittest.TestCase):
         ])
         self.assertTrue(replies[1]["result"]["isError"])
 
+
+    def test_cancel_stops_conversion_and_sends_no_result(self):
+        world = make_world(self.tmp / "w", bedrock=False)
+        out = self.tmp / "cancelled.mcworld"
+        env = dict(self.env, FAKE_CHUNKER_SLOW="3")
+        proc = subprocess.Popen([sys.executable, str(MCP)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, env=env)
+        try:
+            def send(message):
+                proc.stdin.write(json.dumps(message) + "\n")
+                proc.stdin.flush()
+
+            send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "chunker_convert_world", "_meta": {"progressToken": 7},
+                "arguments": {"input_path": str(world), "output_path": str(out), "output_format": "bedrock",
+                              "no_compact": True}}})
+            first = json.loads(proc.stdout.readline())  # progress shows the conversion is running
+            self.assertEqual(first["method"], "notifications/progress")
+            send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+            send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            proc.stdin.close()
+            rest = [json.loads(line) for line in proc.stdout]
+        finally:
+            proc.wait(timeout=30)
+        self.assertEqual([m.get("id") for m in rest if "id" in m], [2])
+        self.assertFalse(out.exists())
 
 class ManifestTests(unittest.TestCase):
     def test_json_manifests_parse(self):
