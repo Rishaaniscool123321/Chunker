@@ -502,13 +502,21 @@ class McpTests(unittest.TestCase):
                 "arguments": {"input_path": str(world), "output_path": str(out), "output_format": "bedrock",
                               "no_compact": True}}})
             first = json.loads(proc.stdout.readline())  # progress shows the conversion is running
-            self.assertEqual(first["method"], "notifications/progress")
+            self.assertEqual(first.get("method"), "notifications/progress", first)
             send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
             send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
             proc.stdin.close()
             rest = [json.loads(line) for line in proc.stdout]
         finally:
-            proc.wait(timeout=30)
+            if not proc.stdin.closed:
+                proc.stdin.close()  # lets the server exit even if an assertion failed above
+            try:
+                proc.wait(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
         self.assertEqual([m.get("id") for m in rest if "id" in m], [2])
         self.assertFalse(out.exists())
 
