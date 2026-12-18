@@ -27,6 +27,7 @@ FAKE = HERE / "fake_chunker_cli.py"
 WORLDS = REPO / "cli" / "src" / "test" / "resources" / "integration" / "worlds"
 
 sys.path.insert(0, str(TOOL.parent))
+sys.path.insert(0, str(MCP.parent))
 import chunker_tool as ct  # noqa: E402
 
 
@@ -120,6 +121,69 @@ class ToolTests(unittest.TestCase):
             ct.prepare_world(str(evil))
         self.assertEqual(ctx.exception.code, "unsafe_archive")
         self.assertFalse((self.tmp / "escape.txt").exists())
+
+    def test_folder_with_several_worlds_is_ambiguous(self):
+        saves = self.tmp / "saves"
+        make_world(saves / "Alpha", bedrock=False)
+        make_world(saves / "Beta", bedrock=True)
+        (saves / "Beta" / "levelname.txt").write_text("Beta Realm", encoding="utf-8")
+        make_world(saves / "Alpha" / "backup", bedrock=False)  # deeper copies don't count
+        with self.assertRaises(ct.ChunkerError) as ctx:
+            ct.prepare_world(str(saves))
+        self.assertEqual(ctx.exception.code, "multiple_worlds")
+        self.assertEqual(ctx.exception.details["worlds"], [{"name": "Alpha", "folder": "Alpha"},
+                                                           {"name": "Beta Realm", "folder": "Beta"}])
+        code, out = self.run_tool("detect", str(saves))
+        self.assertEqual((code, out["error"], len(out["details"]["worlds"])), (1, "multiple_worlds", 2))
+
+    def test_oversized_or_bomb_archives_are_refused(self):
+        bomb = self.tmp / "bomb.zip"
+        with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("level.dat", "x")
+            zf.writestr("db/zeros", b"\0" * (101 * 1024 ** 2))  # ~100 KB packed, far over 1000:1
+        with self.assertRaises(ct.ChunkerError) as ctx:
+            ct.prepare_world(str(bomb))
+        self.assertEqual(ctx.exception.code, "unsafe_archive")
+        saved = ct.MAX_EXTRACTED_BYTES
+        ct.MAX_EXTRACTED_BYTES = 10
+        try:
+            archive = self.tmp / "big.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("level.dat", "more than ten bytes")
+            with self.assertRaises(ct.ChunkerError) as ctx:
+                ct.prepare_world(str(archive))
+            self.assertEqual(ctx.exception.code, "unsafe_archive")
+        finally:
+            ct.MAX_EXTRACTED_BYTES = saved
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell scripts as fake java")
+    def test_old_java_home_falls_back_to_newer_java_on_path(self):
+        def fake_java(folder, version):
+            exe = folder / "bin" / "java"
+            exe.parent.mkdir(parents=True)
+            exe.write_text('#!/bin/sh\necho \'openjdk version "%s"\' >&2\n' % version)
+            exe.chmod(0o755)
+            return exe
+        old, new = fake_java(self.tmp / "jdk11", "11.0.2"), fake_java(self.tmp / "jdk21", "21.0.1")
+        saved = dict(os.environ)
+        try:
+            os.environ["JAVA_HOME"] = str(old.parent.parent)
+            os.environ["PATH"] = str(new.parent)
+            self.assertEqual(ct.find_java(), (str(new), 21))
+            os.environ["PATH"] = str(self.tmp)  # nothing newer anywhere
+            with self.assertRaises(ct.ChunkerError) as ctx:
+                ct.find_java()
+            self.assertEqual(ctx.exception.code, "java_too_old")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_unicode_paths_round_trip_through_the_tool(self):
+        world = make_world(self.tmp / "Café Wörld ✨", bedrock=False)
+        env = dict(self.env, PYTHONIOENCODING="cp1252")  # what Windows pipes default to before Python 3.15
+        code, out = self.run_tool("detect", str(world), env=env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["world"], str(world))
 
     def test_not_a_world(self):
         (self.tmp / "empty").mkdir()
@@ -421,6 +485,22 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(ct.find_local_jar(), path)
         self.assertEqual(ct.download_cli(), path)  # cached: no second download
 
+    def test_update_replaces_an_old_cached_jar(self):
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        old = cache / "chunker-cli-1.0.0.jar"
+        old.write_bytes(FakeGitHub.jar)
+        saved_find_java = ct.find_java
+        ct.find_java = lambda: ("java", 21)
+        try:
+            self.assertEqual(ct.resolve_cli()[1]["cli"], str(old))  # no update: the cached jar is used
+            cli, info = ct.resolve_cli(update=True)
+            self.assertEqual((info["cli"], info["chunker_version"]), (str(cache / "chunker-cli-9.9.9.jar"), "9.9.9"))
+            self.assertEqual(ct.resolve_cli()[1]["chunker_version"], "9.9.9")  # newest is preferred from now on
+        finally:
+            ct.find_java = saved_find_java
+        self.assertIn("setup --update", ct.UPDATE_HINT)
+
     def test_checksum_mismatch(self):
         FakeGitHub.digest = "0" * 64
         with self.assertRaises(ct.ChunkerError) as ctx:
@@ -477,6 +557,36 @@ class McpTests(unittest.TestCase):
         self.assertTrue(out.exists())
         self.assertTrue(any(n["method"] == "notifications/progress" for n in notes))
         self.assertEqual(replies[6]["error"]["code"], -32601)
+
+    def test_progress_never_goes_backwards_across_phases(self):
+        import chunker_mcp
+        sent = []
+        saved = chunker_mcp.send
+        chunker_mcp.send = sent.append
+        try:
+            report = chunker_mcp.make_progress("t")
+            for fraction in (0.0, 0.5, 1.0):
+                report(fraction, "Downloading Chunker")
+            report(0.0, "Converting from Java 1.20.5 to Bedrock 1.21.130")
+            for fraction in (0.0, 0.25, 0.25, 1.0):
+                report(fraction, "Converting")
+        finally:
+            chunker_mcp.send = saved
+        values = [m["params"]["progress"] for m in sent]
+        self.assertEqual(values, sorted(set(values)), values)
+        self.assertTrue(all(m["params"]["progress"] <= m["params"]["total"] for m in sent))
+        self.assertEqual(sent[-1]["params"]["progress"], sent[-1]["params"]["total"])
+
+    def test_unicode_over_stdio(self):
+        world = make_world(self.tmp / "Café Wörld ✨", bedrock=False)
+        payload = (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "chunker_detect_world", "arguments": {"world_path": str(world)}}}, ensure_ascii=False) + "\n")
+        env = dict(self.env, PYTHONIOENCODING="cp1252")
+        proc = subprocess.run([sys.executable, str(MCP)], input=payload.encode("utf-8"), capture_output=True,
+                              env=env, timeout=60)
+        reply = json.loads(proc.stdout.decode("utf-8"))
+        self.assertFalse(reply["result"]["isError"], reply)
+        self.assertEqual(reply["result"]["structuredContent"]["world"], str(world))
 
     def test_bad_arguments_are_tool_errors(self):
         replies, _ = self.session([

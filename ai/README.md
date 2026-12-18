@@ -66,6 +66,17 @@ mkdir -p ~/.agents/skills && cp -r ai/skills/chunker ~/.agents/skills/   # skill
 - MCP: add a stdio server with command `python3` and argument `/absolute/path/to/Chunker/ai/mcp/chunker_mcp.py`
   (for example in `.cursor/mcp.json` or `.vscode/mcp.json`).
 
+### Windows: `python3` may not exist
+The plugin, the Gemini extension and the examples above start the server with `python3`. The python.org installer for
+Windows only creates `python` and the `py` launcher, and `python3` can be a Microsoft Store placeholder. If the
+chunker tools don't appear, run `py -3 --version` to check Python works, then register the server with `py -3` instead:
+```bash
+claude mcp add chunker -- py -3 C:\path\to\Chunker\ai\mcp\chunker_mcp.py
+```
+For JSON configs (Claude Desktop, Cursor, VS Code, Gemini's `gemini-extension.json`), use `"command": "py"` and put
+`"-3"` before the script path in `args`. If you installed the Claude Code plugin, disable its MCP server in `/mcp` so
+the two don't clash; the skill itself keeps working.
+
 ### Any terminal, no AI
 ```bash
 python3 ai/skills/chunker/scripts/chunker_tool.py detect "My World.mcworld"

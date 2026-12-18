@@ -52,8 +52,12 @@ TOOLS = [
         "title": "Set up Chunker",
         "description": "Check that Java 17+ is installed and that the Chunker CLI is available, downloading the "
                        "official chunker-cli jar from GitHub releases if needed. Call this first if another tool "
-                       "reports that Java or Chunker is missing.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                       "reports that Java or Chunker is missing. Pass update=true to fetch the latest Chunker "
+                       "release when a world is from a newer Minecraft version than the cached Chunker supports.",
+        "inputSchema": {"type": "object", "properties": {
+            "update": {"type": "boolean", "description": "Download the latest Chunker release if the cached one is "
+                                                         "older. Default false."},
+        }, "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     },
     {
@@ -137,22 +141,29 @@ def result_content(payload: dict, is_error: bool = False) -> dict:
 def make_progress(token):
     if token is None:
         return None
-    state = {"last": -1}
+    state = {"last": -1, "message": None, "base": 0}
 
     def report(fraction: float, message: str) -> None:
-        pct = int(fraction * 100)
-        if pct == state["last"]:
+        # MCP requires progress to increase for a token, but one call can have several phases (downloading Chunker,
+        # then converting), each running 0..1. Each new phase continues from where the last one stopped, on a total
+        # that grows with it, so the value never goes backwards.
+        if message != state["message"] and state["message"] is not None:
+            state["base"] = state["last"] + 1
+        state["message"] = message
+        pct = state["base"] + int(max(0.0, min(1.0, fraction)) * 100)
+        if pct <= state["last"]:
             return
         state["last"] = pct
         send({"jsonrpc": "2.0", "method": "notifications/progress",
-              "params": {"progressToken": token, "progress": pct, "total": 100, "message": message}})
+              "params": {"progressToken": token, "progress": pct, "total": state["base"] + 100, "message": message}})
 
     return report
 
 
 def call_tool(name: str, args: dict, progress, cancel=None) -> dict:
     memory = args.get("memory")
-    cli, info = ct.resolve_cli(memory=memory, progress=progress)
+    cli, info = ct.resolve_cli(memory=memory, progress=progress,
+                               update=name == "chunker_setup" and bool(args.get("update")))
 
     if name == "chunker_setup":
         return dict(ok=True, **info, cache_dir=str(ct.cache_dir()))
@@ -259,6 +270,7 @@ def handle(message: dict) -> None:
 
 
 def main() -> int:
+    ct.use_utf8_stdio()
     ct.log("Chunker MCP server %s ready (stdio)." % SERVER_VERSION)
     for line in sys.stdin:
         line = line.strip()

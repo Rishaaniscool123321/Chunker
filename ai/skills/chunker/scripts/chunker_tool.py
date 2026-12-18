@@ -65,13 +65,14 @@ RELEASES_URL = "%s/%s/releases" % (GITHUB_URL, GITHUB_REPO)
 JAR_PATTERN = re.compile(r"^chunker-cli-(\d+(?:\.\d+)*)\.jar$", re.IGNORECASE)
 # Writers Chunker lists for its own web app; they don't produce a playable world.
 INTERNAL_FORMATS = ("PREVIEW", "SETTINGS")
+UPDATE_HINT = ("If the world comes from a Minecraft version newer than this Chunker, run `setup --update` (MCP: chunker_setup with update=true) to get the latest Chunker and try again.")
 # Converter.logMissingMapping prints "Missing <type> mapping for <id>" to stderr, once per id.
 MISSING_MAPPING = re.compile(r"^Missing (.+?) mapping for (.+)$")
 # Messages CLI.java prints before giving up, mapped to an error code and advice.
 KNOWN_FAILURES = (
     ("Failed to find suitable reader", "unsupported_world",
      "Chunker could not read this world. Check that it is a complete Java or Bedrock world (Bedrock worlds need their "
-     "db folder) from a version this Chunker supports; `detect` gives the same answer faster."),
+     "db folder) from a version this Chunker supports; `detect` gives the same answer faster. " + UPDATE_HINT),
     ("Failed to find suitable writer", "format_not_supported", "Run `formats` and pick one of the listed formats."),
     ("Original NBT is not available", "keep_original_nbt_mismatch",
      "--keep-original-nbt only works when the output is the same edition as the input. Turn it off, or convert to "
@@ -171,6 +172,7 @@ def find_java() -> Tuple[str, int]:
     if which:
         candidates.append(which)
 
+    too_old: Optional[Tuple[str, int]] = None
     for java in candidates:
         if not Path(java).exists():
             continue
@@ -186,9 +188,11 @@ def find_java() -> Tuple[str, int]:
             major = int(match.group(2))
         if major >= MIN_JAVA:
             return java, major
+        too_old = too_old or (java, major)  # e.g. an old JAVA_HOME; a newer java on PATH may still be fine
+    if too_old:
         raise ChunkerError(
             "java_too_old",
-            "Chunker needs Java %d or newer, but %s is Java %d." % (MIN_JAVA, java, major),
+            "Chunker needs Java %d or newer, but %s is Java %d." % (MIN_JAVA, too_old[0], too_old[1]),
             "Install a newer JDK/JRE (for example Eclipse Temurin 21 from https://adoptium.net) or set JAVA_HOME.",
         )
     raise ChunkerError(
@@ -374,8 +378,12 @@ def _native_launcher(path: Path) -> Path:
 
 
 def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
-                progress: Optional[ProgressCallback] = None) -> Tuple[CliCommand, dict]:
-    """Return (command prefix, info) used to run Chunker."""
+                progress: Optional[ProgressCallback] = None, update: bool = False) -> Tuple[CliCommand, dict]:
+    """Return (command prefix, info) used to run Chunker.
+
+    update=True first fetches the latest release (or CHUNKER_VERSION) into the cache, so a jar cached long ago stops
+    being used once a newer Chunker exists. It has no effect when CHUNKER_CLI names a specific build.
+    """
     memory = memory or os.environ.get("CHUNKER_MEMORY")
     if memory and not re.match(r"^\d+[kKmMgGtT]?$", memory):
         raise ChunkerError("invalid_argument", "Memory must look like 4G, 8G or 4096M, not %r." % memory)
@@ -400,6 +408,10 @@ def resolve_cli(allow_download: bool = True, memory: Optional[str] = None,
             return CliCommand(prefix, env), info
         jar = path
     else:
+        if update:
+            if not allow_download or os.environ.get("CHUNKER_NO_DOWNLOAD") == "1":
+                raise ChunkerError("invalid_argument", "Updating Chunker needs a download, but downloading is disabled.")
+            download_cli(progress=progress)  # returns at once when the newest jar is already cached
         jar = find_local_jar(os.environ.get("CHUNKER_VERSION"))
         if jar is None:
             if not allow_download or os.environ.get("CHUNKER_NO_DOWNLOAD") == "1":
@@ -539,26 +551,60 @@ def resolve_format(spec: str, formats: dict) -> str:
 # --------------------------------------------------------------------------------------
 
 
+def _world_name(folder: Path) -> str:
+    """Bedrock keeps the display name in levelname.txt; Java worlds are named after their folder."""
+    try:
+        name = (folder / "levelname.txt").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        name = ""
+    return name or folder.name
+
+
 def _find_world_root(base: Path) -> Optional[Path]:
-    """Find the shallowest folder that contains level.dat."""
+    """Find the folder that contains level.dat: base itself, or the one world inside it.
+
+    A folder holding several worlds at the same depth (a saves or minecraftWorlds folder) is ambiguous, so that is an
+    error listing them rather than a guess.
+    """
     if (base / WORLD_MARKER).is_file():
         return base
-    best: Optional[Path] = None
-    for marker in base.rglob(WORLD_MARKER):
-        if "__MACOSX" in marker.parts:
-            continue
-        if best is None or len(marker.parent.parts) < len(best.parts):
-            best = marker.parent
-    return best
+    roots = [marker.parent for marker in base.rglob(WORLD_MARKER)
+             if marker.is_file() and "__MACOSX" not in marker.relative_to(base).parts]
+    if not roots:
+        return None
+    depth = min(len(root.parts) for root in roots)
+    shallowest = sorted(root for root in roots if len(root.parts) == depth)
+    if len(shallowest) > 1:
+        worlds = [{"name": _world_name(root), "folder": root.relative_to(base).as_posix()} for root in shallowest]
+        raise ChunkerError("multiple_worlds", "%d worlds were found; say which one to use." % len(worlds),
+                           "Ask the user which world they mean, then pass that world's folder.",
+                           {"worlds": worlds[:50]})
+    return shallowest[0]
+
+
+MAX_EXTRACTED_BYTES = int(os.environ.get("CHUNKER_MAX_EXTRACT_GB", "50")) * 1024 ** 3
+MAX_COMPRESSION_RATIO = 1000  # real worlds compress far less; zip bombs compress far more
 
 
 def _safe_extract(archive: Path, destination: Path) -> None:
     destination = destination.resolve()
     with zipfile.ZipFile(archive) as zf:
-        for member in zf.infolist():
+        members = zf.infolist()
+        for member in members:
             target = (destination / member.filename).resolve()
             if destination not in target.parents and target != destination:
                 raise ChunkerError("unsafe_archive", "The archive contains an unsafe path: %s" % member.filename)
+        total = sum(member.file_size for member in members)
+        packed = sum(member.compress_size for member in members)
+        if total > MAX_EXTRACTED_BYTES or (total > 100 * 1024 ** 2 and total > packed * MAX_COMPRESSION_RATIO):
+            raise ChunkerError("unsafe_archive", "%s would unpack to %.1f GB, which is too large or suspiciously "
+                               "compressed for a Minecraft world." % (archive.name, total / 1024 ** 3),
+                               "Unzip it yourself and pass the world folder, or set CHUNKER_MAX_EXTRACT_GB.")
+        free = shutil.disk_usage(str(destination)).free
+        if total > free:
+            raise ChunkerError("disk_full", "Unpacking %s needs %.1f GB but the temp folder has %.1f GB free."
+                               % (archive.name, total / 1024 ** 3, free / 1024 ** 3),
+                               "Free some space, set TMPDIR to a bigger disk, or unzip it yourself and pass the folder.")
         zf.extractall(destination)
 
 
@@ -771,7 +817,7 @@ def detect_world(cli: Sequence[str], source: str, timeout: float = 180) -> dict:
         if message.get("type") == "error":
             raise ChunkerError("unsupported_world", message.get("error") or "World format is not supported.",
                                "Check that this is a complete Java or Bedrock world (Bedrock worlds need their db "
-                               "folder) and that this Chunker version supports it.")
+                               "folder). " + UPDATE_HINT)
 
         output = message.get("output") or {}
         detected = output.get("input") or {}
@@ -1058,7 +1104,19 @@ def _stderr_progress() -> ProgressCallback:
     return report
 
 
+def use_utf8_stdio() -> None:
+    """Agents and MCP clients exchange UTF-8; Windows otherwise uses the legacy code page for pipes (until Python 3.15)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None and (getattr(stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            try:
+                reconfigure(encoding="utf-8", errors="replace" if stream is not sys.stdin else "strict")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    use_utf8_stdio()
     parser = argparse.ArgumentParser(
         prog="chunker_tool.py",
         description="Convert Minecraft worlds between Java and Bedrock with Chunker. Prints JSON.",
@@ -1067,7 +1125,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-download", action="store_true", help="Never download Chunker.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("setup", help="Check Java and get the Chunker CLI (downloads it if needed).")
+    setup = sub.add_parser("setup", help="Check Java and get the Chunker CLI (downloads it if needed).")
+    setup.add_argument("--update", action="store_true",
+                       help="Download the latest Chunker release if the cached one is older (needed for worlds from "
+                            "newer Minecraft versions).")
     sub.add_parser("formats", help="List every output format this Chunker can write.")
 
     p_detect = sub.add_parser("detect", help="Detect the edition and version of a world.")
@@ -1100,7 +1161,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     progress = _stderr_progress()
     try:
-        cli, info = resolve_cli(allow_download=not args.no_download, memory=args.memory, progress=progress)
+        cli, info = resolve_cli(allow_download=not args.no_download, memory=args.memory, progress=progress,
+                                update=getattr(args, "update", False))
         if args.command == "setup":
             _print(dict(ok=True, **info, cache_dir=str(cache_dir()), tool_version=__version__))
         elif args.command == "formats":

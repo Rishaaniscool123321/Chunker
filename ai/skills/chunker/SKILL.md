@@ -111,7 +111,9 @@ Every failure prints `{"ok": false, "error": <code>, "message": ..., "hint": ...
 |---|---|
 | `java_missing`, `java_too_old` | Install Java 17+ (Temurin 21 recommended) or set `JAVA_HOME`. |
 | `download_failed`, `cli_not_found` | Provide the jar manually (see above) or set `CHUNKER_CLI`. |
-| `not_a_world`, `unsupported_world`, `bad_archive` | Check the path points at a real world (has `level.dat`); Bedrock needs its `db` folder. |
+| `not_a_world`, `unsupported_world`, `bad_archive` | Check the path points at a real world (has `level.dat`); Bedrock needs its `db` folder. If the world is from a newer Minecraft than Chunker supports, run `TOOL setup --update` and retry. |
+| `multiple_worlds` | The folder holds several worlds (`details.worlds`). Ask the user which one, then pass that world's folder. |
+| `unsafe_archive`, `disk_full` | The archive is too big, suspiciously compressed, or doesn't fit on disk. Ask the user to unzip it themselves and pass the folder. |
 | `ambiguous_format`, `format_not_supported` | Ask which edition/version; `details.closest` lists nearby formats, `TOOL formats` lists all. |
 | `keep_original_nbt_mismatch` | `--keep-original-nbt` only works when input and output are the same edition; drop it. |
 | `invalid_argument`, `invalid_settings`, `settings_not_found` | Fix the option or JSON named in `message` (settings must be JSON objects; see references/settings.md). |
