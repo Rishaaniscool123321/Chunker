@@ -962,7 +962,8 @@ def convert_world(
         log("Running: %s" % " ".join(a if len(a) < 120 else a[:117] + "..." for a in args))
         started = time.monotonic()
         tail: List[str] = []
-        state: Dict[str, Optional[str]] = {"summary": None, "failure": None, "cause": None, "first_error": None}
+        state: Dict[str, Optional[str]] = {"summary": None, "failure": None, "cause": None, "first_error": None,
+                                           "oom": None}
         missing: Dict[str, List[str]] = {}
         completed = threading.Event()
 
@@ -991,6 +992,8 @@ def convert_world(
                     return
                 if state["failure"] is None and any(line.startswith(known) for known, _, _ in KNOWN_FAILURES):
                     state["failure"] = line
+                if "java.lang.OutOfMemoryError" in line:
+                    state["oom"] = line
                 if line.startswith("Caused by: "):
                     state["cause"] = line[len("Caused by: "):]
                 elif state["first_error"] is None and not line.startswith(("\tat ", "\t...", "Usage:", " ")):
@@ -1023,7 +1026,9 @@ def convert_world(
         if killed == "cancelled":
             cleanup_partial()
             raise ChunkerError("cancelled", "The conversion was cancelled.")
-        if code == 12:  # CLI.java exits with 12 on OutOfMemoryError
+        # CLI.java exits with 12 on OutOfMemoryError, but one thrown in a worker thread arrives wrapped in other
+        # exceptions and the CLI exits with 1, so the error text counts too.
+        if code == 12 or (code != 0 and state["oom"]):
             cleanup_partial()
             hint = "Give Java more memory, e.g. --memory 8G (or CHUNKER_MEMORY=8G), or convert part of the world with --keep-area."
             raise ChunkerError("out_of_memory", "Chunker ran out of memory.", hint, {"log_tail": log_tail})

@@ -16,6 +16,7 @@ and with which exit code:
   * a settings value that isn't "{...}" and isn't a file: picocli conversion error, exit 2
 
 FAKE_CHUNKER_FAIL=oom  -> OutOfMemoryError, exit code 12
+FAKE_CHUNKER_FAIL=oom-wrapped -> OutOfMemoryError in a worker thread: wrapped in other exceptions, exit code 1
 FAKE_CHUNKER_FAIL=crash -> writes part of the output, then "Failed with exception" and a stack trace, exit 1
 FAKE_CHUNKER_SLOW=<seconds> -> pause that long between progress lines
 """
@@ -154,6 +155,13 @@ def main(argv) -> int:
     err("Missing entity mapping for VILLAGER")
     err("Missing entity mapping for COW")
     err("Missing block entity mapping for minecraft:custom_thing")
+    if os.environ.get("FAKE_CHUNKER_FAIL") == "oom-wrapped":
+        err("Failed with exception")
+        err("java.util.concurrent.CompletionException: com.google.common.util.concurrent.ExecutionError: "
+            "java.lang.OutOfMemoryError: Java heap space")
+        err("\tat java.base/java.util.concurrent.CompletableFuture.completeExceptionally(CompletableFuture.java:2162)")
+        err("Caused by: java.lang.OutOfMemoryError: Java heap space")
+        return 1
     if os.environ.get("FAKE_CHUNKER_FAIL") == "crash":
         err("Failed with exception")
         err("java.util.concurrent.CompletionException: java.lang.IllegalStateException: Region file is corrupt")

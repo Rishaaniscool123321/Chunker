@@ -49,7 +49,8 @@ class ToolTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_tool(self, *args, env=None):
-        proc = subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, env=env or self.env)
+        proc = subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, encoding="utf-8",
+                              env=env or self.env)  # the tool always writes UTF-8
         return proc.returncode, json.loads(proc.stdout)
 
     # ---- formats -------------------------------------------------------------------
@@ -402,6 +403,11 @@ class ToolTests(unittest.TestCase):
         code, result = self.run_tool("convert", str(world), str(self.tmp / "o"), "-f", "bedrock", env=env)
         self.assertEqual(result["error"], "out_of_memory")
         self.assertIn("--memory", result["hint"])
+        # The real CLI exits with 1, not 12, when the OutOfMemoryError is thrown in a worker thread.
+        env = dict(self.env, FAKE_CHUNKER_FAIL="oom-wrapped")
+        code, result = self.run_tool("convert", str(world), str(self.tmp / "o2"), "-f", "bedrock", env=env)
+        self.assertEqual((code, result["error"]), (1, "out_of_memory"), result)
+        self.assertFalse((self.tmp / "o2").exists())
 
     def test_invalid_json_setting(self):
         world = make_world(self.tmp / "w", bedrock=False)
