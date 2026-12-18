@@ -177,7 +177,7 @@ def find_java() -> Tuple[str, int]:
         if not Path(java).exists():
             continue
         try:
-            proc = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=30)
+            proc = subprocess.run([java, "-version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             continue
         match = re.search(r'version "(\d+)(?:\.(\d+))?', proc.stderr + proc.stdout)
@@ -271,7 +271,7 @@ def _latest_tags_without_api() -> List[str]:
     if git:
         try:
             proc = subprocess.run([git, "ls-remote", "--tags", "--refs", "%s/%s" % (GITHUB_URL, GITHUB_REPO)],
-                                  capture_output=True, text=True, timeout=60)
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             tags = re.findall(r"refs/tags/v?(\d+(?:\.\d+)*)$", proc.stdout, re.MULTILINE)
             return sorted(set(tags), key=version_key, reverse=True)[:3]
         except (OSError, subprocess.TimeoutExpired):
@@ -455,8 +455,10 @@ def format_to_version(format_id: str) -> Optional[str]:
 def list_formats(cli: Sequence[str]) -> dict:
     """Ask Chunker which output formats it supports (by passing an invalid format)."""
     with tempfile.TemporaryDirectory(prefix="chunker-formats-") as tmp:
+        # stdin=DEVNULL everywhere: on Windows, letting a child inherit a stdin pipe that another thread is reading
+        # (the MCP server's request loop) can block process creation until that read finishes.
         proc = subprocess.run(
-            list(cli) + ["-i", tmp, "-o", os.path.join(tmp, "out"), "-f", "?"],
+            list(cli) + ["-i", tmp, "-o", os.path.join(tmp, "out"), "-f", "?"], stdin=subprocess.DEVNULL,
             capture_output=True, text=True, errors="replace", timeout=180, env=_env_for(cli),
         )
     # picocli rejects the format before any conversion starts: exit code 2 and, on stderr,

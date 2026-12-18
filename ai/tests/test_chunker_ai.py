@@ -183,7 +183,7 @@ class ToolTests(unittest.TestCase):
         env = dict(self.env, PYTHONIOENCODING="cp1252")  # what Windows pipes default to before Python 3.15
         code, out = self.run_tool("detect", str(world), env=env)
         self.assertEqual(code, 0, out)
-        self.assertEqual(out["world"], str(world))
+        self.assertEqual(out["world"], str(world.resolve()))
 
     def test_not_a_world(self):
         (self.tmp / "empty").mkdir()
@@ -586,7 +586,7 @@ class McpTests(unittest.TestCase):
                               env=env, timeout=60)
         reply = json.loads(proc.stdout.decode("utf-8"))
         self.assertFalse(reply["result"]["isError"], reply)
-        self.assertEqual(reply["result"]["structuredContent"]["world"], str(world))
+        self.assertEqual(reply["result"]["structuredContent"]["world"], str(world.resolve()))
 
     def test_bad_arguments_are_tool_errors(self):
         replies, _ = self.session([
@@ -637,6 +637,17 @@ class ManifestTests(unittest.TestCase):
             path = REPO / rel
             self.assertTrue(path.exists(), rel)
             json.loads(path.read_text())
+
+    def test_children_never_inherit_stdin(self):
+        # On Windows, a child inheriting the MCP server's stdin pipe while the request loop reads it can hang.
+        import ast
+        tree = ast.parse(TOOL.read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr in ("run", "Popen", "check_output", "call")
+                 and getattr(node.func.value, "id", None) == "subprocess"]
+        self.assertGreaterEqual(len(calls), 4)
+        for call in calls:
+            self.assertIn("stdin", [kw.arg for kw in call.keywords], "subprocess call on line %d" % call.lineno)
 
     def test_skill_frontmatter(self):
         text = (AI_DIR / "skills" / "chunker" / "SKILL.md").read_text()
