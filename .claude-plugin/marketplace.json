@@ -1,0 +1,20 @@
+{
+  "name": "chunker",
+  "owner": {
+    "name": "Chunker contributors"
+  },
+  "metadata": {
+    "description": "Minecraft world conversion (Java <-> Bedrock, any supported version) for Claude Code, powered by Chunker.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "chunker",
+      "source": "./ai",
+      "description": "Convert Minecraft worlds between Java and Bedrock editions and game versions. Adds the chunker skill and an MCP server with detect/convert tools.",
+      "version": "0.1.0",
+      "category": "productivity",
+      "keywords": ["minecraft", "world", "convert", "bedrock", "java", "mcworld", "chunker"]
+    }
+  ]
+}

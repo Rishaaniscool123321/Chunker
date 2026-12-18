@@ -37,3 +37,6 @@ build/
 
 # Testing
 output/
+# Python
+__pycache__/
+*.pyc

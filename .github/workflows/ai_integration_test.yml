@@ -1,0 +1,50 @@
+name: AI integration tests
+
+on:
+  push:
+    paths: [ "ai/**", ".claude-plugin/**", "gemini-extension.json", ".github/workflows/ai_integration_test.yml" ]
+  pull_request:
+    paths: [ "ai/**", ".claude-plugin/**", "gemini-extension.json", ".github/workflows/ai_integration_test.yml" ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s ai/tests -v
+      - name: Package skill
+        run: python ai/scripts/package_skill.py
+
+  real-cli:
+    # The tests above use a fake CLI; this job checks the same code against a freshly built chunker-cli jar.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v4
+      - name: Build the CLI jar
+        run: chmod +x gradlew && ./gradlew :cli:build -x test
+      - name: Run end-to-end tests
+        shell: bash
+        run: |
+          export CHUNKER_E2E_CLI="$(ls build/libs/chunker-cli-*.jar | head -n 1)"
+          python -m unittest discover -s ai/tests -p "test_real_cli.py" -v

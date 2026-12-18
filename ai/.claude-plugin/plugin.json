@@ -1,0 +1,26 @@
+{
+  "name": "chunker",
+  "version": "0.1.0",
+  "description": "Convert Minecraft worlds between Java Edition and Bedrock Edition (and between game versions) with Chunker: a skill plus MCP tools to detect and convert worlds, .zip and .mcworld files.",
+  "author": {
+    "name": "Chunker contributors"
+  },
+  "homepage": "https://github.com/HiveGamesOSS/Chunker",
+  "repository": "https://github.com/HiveGamesOSS/Chunker",
+  "license": "MIT",
+  "keywords": [
+    "minecraft",
+    "world-conversion",
+    "bedrock",
+    "java-edition",
+    "mcworld"
+  ],
+  "network": {
+    "hosts": [
+      "api.github.com",
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ]
+  }
+}

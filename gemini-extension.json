@@ -1,0 +1,11 @@
+{
+  "name": "chunker",
+  "version": "0.1.0",
+  "description": "Convert Minecraft worlds between Java and Bedrock editions and game versions with Chunker.",
+  "mcpServers": {
+    "chunker": {
+      "command": "python3",
+      "args": ["${extensionPath}${/}ai${/}mcp${/}chunker_mcp.py"]
+    }
+  }
+}
